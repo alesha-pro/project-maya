@@ -172,6 +172,7 @@ struct Src {
     StFile st;                              // mtp.safetensors
     std::unique_ptr<maya::GgufFile> g;    // or the GGUF
     bool verbatim = false;                  // (a GGUF that keeps the safetensors names, under "mtp.": arch inkling2-mtp)
+    bool prefold = false;                   // (llama.cpp master dflash GGUF: markov_w2 pre-folded, ctx_mix/ctx_norm names)
 };
 
 bool is_gguf(const std::string& path) {
@@ -183,8 +184,15 @@ bool is_gguf(const std::string& path) {
     return yes;
 }
 
-std::string gguf_name(const std::string& n, bool verbatim) {
+std::string gguf_name(const std::string& n, bool verbatim, bool prefold = false) {
     if (verbatim) return "mtp." + n;
+    if (prefold) {
+        if (n == "markov_head.dflare_norm.weight") return "markov_ctx_norm.weight";
+        if (n == "markov_head.markov_w2.weight") return "markov_w2.weight";
+        if (n == "markov_head.markov_w2.bias") return "markov_w2.bias";
+        if (n == "markov_ctx_mix.weight") return "markov_ctx_mix.weight";
+        if (n.rfind("blk.", 0) == 0) return n;
+    }
     static const std::map<std::string, std::string> top = {
         {"fuse_weight", "dspark_fuse.weight"},
         {"mask_embed", "mask_embd.weight"},
@@ -214,16 +222,19 @@ std::string gguf_name(const std::string& n, bool verbatim) {
     if (const auto it = top.find(n); it != top.end()) return it->second;
     if (n.rfind("layers.", 0) == 0) {
         const size_t dot = n.find('.', 7);
-        if (dot != std::string::npos)
-            if (const auto it = layer.find(n.substr(dot + 1)); it != layer.end())
+        if (dot != std::string::npos) {
+            const std::string suf = n.substr(dot + 1);
+            if (prefold && suf == "dflare_norm.weight") return "blk." + n.substr(7, dot - 7) + ".ctx_norm.weight";
+            if (const auto it = layer.find(suf); it != layer.end())
                 return "blk." + n.substr(7, dot - 7) + "." + it->second;
+        }
     }
     throw std::runtime_error("drafter: no GGUF name for " + n);
 }
 
 // the GGUF tensor of a safetensors name, its shape checked (GGUF dims run the other way: [in, out])
 const maya::TensorInfo& g_tensor(const Src& s, const std::string& n, const std::vector<int64_t>& shape) {
-    const std::string gn = gguf_name(n, s.verbatim);
+    const std::string gn = gguf_name(n, s.verbatim, s.prefold);
     const maya::TensorInfo* t = s.g->find(gn);
     if (!t) throw std::runtime_error("drafter: no tensor " + gn + " in the GGUF");
     bool same = t->shape.size() == shape.size();
@@ -235,7 +246,7 @@ const maya::TensorInfo& g_tensor(const Src& s, const std::string& n, const std::
 // the first dimension (safetensors order) of a tensor
 int64_t src_dim0(const Src& s, const std::string& n) {
     if (s.g) {
-        const maya::TensorInfo* t = s.g->find(gguf_name(n, s.verbatim));
+        const maya::TensorInfo* t = s.g->find(gguf_name(n, s.verbatim, s.prefold));
         if (!t || t->shape.size() != 2) throw std::runtime_error("drafter: no 2-D " + gguf_name(n, s.verbatim));
         return (int64_t) t->shape[1];
     }
@@ -336,8 +347,8 @@ void check_gguf(const maya::GgufFile& g, int C, int layers, int H, int KV, int F
     }
     if (!arch || arch->s != "dflash") throw std::runtime_error("drafter: the GGUF is not a DSpark drafter (architecture " +
                                                                (arch ? arch->s : std::string("?")) + ", dflash expected)");
-    if (!g.find("dspark_hidden_out.weight"))
-        throw std::runtime_error("drafter: the GGUF is not Inkling 2's DSpark (no dspark_hidden_out)");
+    if (!g.find("dspark_hidden_out.weight") && !g.find("markov_w2.weight"))
+        throw std::runtime_error("drafter: the GGUF is not Inkling 2's DSpark (no dspark_hidden_out or markov_w2)");
     auto want = [&](const char* key, double v) {
         if (num(key) != v)
             throw std::runtime_error(std::string("drafter: the GGUF's ") + key + " is " + std::to_string(num(key)) +
@@ -350,7 +361,12 @@ void check_gguf(const maya::GgufFile& g, int C, int layers, int H, int KV, int F
     want("dflash.attention.head_count_kv", KV);
     want("dflash.feed_forward_length", F);
     want("dflash.attention.key_length", 128);
-    want("dflash.attention.sliding_window", 1024);
+    {
+        const double sw = num("dflash.attention.sliding_window");
+        if (sw != 1024 && sw != 1025)
+            throw std::runtime_error("drafter: the GGUF's dflash.attention.sliding_window is " + std::to_string(sw) +
+                                     ", expected 1024 or 1025");
+    }
     want("dflash.rope.freq_base", 1e6);
     if (std::fabs(num("dflash.attention.layer_norm_rms_epsilon") - 1e-6) > 1e-9)
         throw std::runtime_error("drafter: the GGUF's RMS epsilon is not 1e-6");
@@ -405,6 +421,8 @@ struct Drafter {
     uint16_t *w1, *rnn_w;
     std::vector<uint16_t> hout_w;   // host BF16, for the fold
     std::vector<float> hout_b;      // host, for the fold (the original's BF16 values)
+    std::vector<float> prefold_w;   // host F32 [V][R] for llama.cpp master pre-folded markov_w2.weight
+    std::vector<float> prefold_b;   // host F32 [V] for markov_w2.bias
     uint16_t *fold_w = nullptr, *fold_b = nullptr;   // FP16 [R][n_rows], [n_rows]
     // the fold as int8 [R][n_rows], a row's scale apart (fold_sc [R]; xs = latent * fold_sc a draft): half the bytes
     // a draft reads - fold_w is then gone after the load.  IK2_DRAFT_FOLD=f16: the FP16 table
@@ -709,6 +727,7 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     if (f.g) {
         const auto* arch = f.g->get("general.architecture");
         f.verbatim = arch && arch->s == "inkling2-mtp";
+        f.prefold = f.g->find("markov_w2.weight") != nullptr;
         check_gguf(*f.g, C, layers, d->H, d->KV, d->F, d->taps, local);
         // (the layers' matrices on the tensor cores straight from their Q8_0 blocks - q8_tile, sm_75 on; else their
         //  values in BF16, as mtp.safetensors' are read)
@@ -720,7 +739,18 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     d->V = (int) src_dim0(f, "markov_head.markov_w1.weight");
     // fuse_weight [layers + 1][taps] -> softmax over each row
     {
-        const auto fw = src_f32(f, "fuse_weight", {layers + 1, d->taps});
+        std::vector<float> fw;
+        if (f.prefold) {
+            fw.reserve((size_t) (layers + 1) * d->taps);
+            for (int i = 0; i < layers; ++i) {
+                const auto row = src_f32(f, "blk." + std::to_string(i) + ".ctx_mix.weight", {d->taps});
+                fw.insert(fw.end(), row.begin(), row.end());
+            }
+            const auto row = src_f32(f, "markov_ctx_mix.weight", {d->taps});
+            fw.insert(fw.end(), row.begin(), row.end());
+        } else {
+            fw = src_f32(f, "fuse_weight", {layers + 1, d->taps});
+        }
         std::vector<float> a(fw.size());
         for (int r = 0; r <= layers; ++r) {
             float m = -1e30f, sum = 0;
@@ -769,13 +799,23 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         }
     }
     d->norm = vec("norm.weight", C);
-    d->mask = vec("mask_embed", C);
+    if (f.g && f.g->find("mask_embd.weight") && f.g->find("mask_embd.weight")->shape.size() == 2) {
+        const auto m2 = src_f32(f, "mask_embed", {(int64_t) f.g->find("mask_embd.weight")->shape[1], C});
+        d->mask = up32f(d, std::vector<float>(m2.begin(), m2.begin() + C));
+    } else {
+        d->mask = vec("mask_embed", C);
+    }
     d->mk_dflare = vec("markov_head.dflare_norm.weight", C);
     d->w1 = up16(d, src_bf16(f, "markov_head.markov_w1.weight", {d->V, R}));
     d->rnn_w = up16(d, src_bf16(f, "markov_head.rnn_proj.weight", {3 * R, 2 * R + 2 * C}));
     d->rnn_b = vec("markov_head.rnn_proj.bias", 3 * R);
-    d->hout_w = src_bf16(f, "markov_head.hidden_out.weight", {C, R});
-    d->hout_b = src_f32(f, "markov_head.hidden_out.bias", {C});
+    if (f.prefold) {
+        d->prefold_w = src_f32(f, "markov_head.markov_w2.weight", {d->V, R});
+        d->prefold_b = src_f32(f, "markov_head.markov_w2.bias", {d->V});
+    } else {
+        d->hout_w = src_bf16(f, "markov_head.hidden_out.weight", {C, R});
+        d->hout_b = src_f32(f, "markov_head.hidden_out.bias", {C});
+    }
     // work buffers
     const size_t T = kBlock;
     d->x = dalloc<float>(T * C), d->res = dalloc<float>(T * C), d->h = dalloc<float>(T * C);
@@ -812,6 +852,32 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         d->shortlist_scores = dalloc<float>(stride);
     }
     // fold_w [R][n_rows] = (lm . hidden_out)^T, fold_b [n_rows] = lm . b (stored as FP16 to halve Markov traffic).
+    if (!d->prefold_w.empty()) {
+        // Pre-folded llama.cpp master DSpark GGUF: markov_w2.weight [V][R] and markov_w2.bias [V] already hold
+        // (lm_head @ hidden_out) and (lm_head @ hidden_out.bias) - transpose into FP16 [R][n_rows] directly.
+        {
+            Track kept(&d->mem);
+            d->fold_w = dalloc<uint16_t>((size_t) R * n_rows);
+            d->fold_b = dalloc<uint16_t>(n_rows);
+            d->base = dalloc<float>((size_t) (kBlock - 1) * n_rows);
+        }
+        const int vlim = std::min(d->V, n_rows);
+        auto f2h = [](float x) -> uint16_t { return (uint16_t) __half_as_ushort(__float2half_rn(x)); };
+        std::vector<uint16_t> hw((size_t) R * n_rows, 0), hb((size_t) n_rows, 0);
+        if (d->shortlist) {
+            for (int v = 0; v < vlim; ++v)
+                for (int r = 0; r < R; ++r) hw[(size_t) v * R + r] = f2h(d->prefold_w[(size_t) v * R + r]);
+        } else {
+            for (int v = 0; v < vlim; ++v)
+                for (int r = 0; r < R; ++r) hw[(size_t) r * n_rows + v] = f2h(d->prefold_w[(size_t) v * R + r]);
+        }
+        for (int v = 0; v < vlim; ++v) hb[(size_t) v] = f2h(d->prefold_b[(size_t) v]);
+        cu(cudaMemcpy(d->fold_w, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice), "prefold w");
+        cu(cudaMemcpy(d->fold_b, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice), "prefold b");
+        d->prefold_w.clear(), d->prefold_w.shrink_to_fit();
+        d->prefold_b.clear(), d->prefold_b.shrink_to_fit();
+        d->vram += ((size_t) R + 1) * n_rows * 2 + (size_t) (kBlock - 1) * n_rows * 4;
+    } else {
     // Compute chunked in F32 (like inkling2_mtp.py's 4096-row double() fold) so BF16 hout_w/b never underflow FP16
     // before the C=4608 inner product, then round once to FP16.
     std::vector<float> ht((size_t) R * C), hb(C);
@@ -853,6 +919,7 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
     cu(cudaStreamSynchronize(d->s), "fold");
     cudaFree(dht), cudaFree(dhb), cudaFree(dlm), cudaFree(dfw), cudaFree(dfb);
     d->vram += ((size_t) R + 1) * n_rows * 2 + (size_t) (kBlock - 1) * n_rows * 4;
+    }
     const bool want_i8 = !(getenv("IK2_DRAFT_FOLD") && std::string(getenv("IK2_DRAFT_FOLD")) == "f16");
     if (want_i8 && !d->shortlist && n_rows % 8 == 0) {
         // (each row over the vocabulary rounded to int8 of its largest value: the drafts only)

@@ -265,6 +265,88 @@ void test_project_res() {
     CU(cudaMemcpy(dy2, y.data(), y.size() * sizeof(float), cudaMemcpyHostToDevice));
     k::project_res(dy2, dr, 0.0f, dres, T, C, 0);
     expect("project_res: scale 0 is y + res", host(dy2, want.size()), want0, 0.0);
+    // multi-direction project_res_k: K=1..4 orthonormal directions, both writes (post_add=false) and streams (post_add=true)
+    for (int K : {1, 2, 3, 4}) {
+        // Gram-Schmidt in double to build K exact unit orthonormal directions
+        std::vector<std::vector<double>> vd((size_t) K, std::vector<double>(C));
+        std::vector<float> V((size_t) K * C);
+        for (int ki = 0; ki < K; ++ki) {
+            auto raw_v = fvec(C);
+            for (int e = 0; e < C; ++e) vd[ki][e] = raw_v[e];
+            for (int pj = 0; pj < ki; ++pj) {
+                double d = 0;
+                for (int e = 0; e < C; ++e) d += vd[ki][e] * vd[pj][e];
+                for (int e = 0; e < C; ++e) vd[ki][e] -= d * vd[pj][e];
+            }
+            double ss = 0;
+            for (int e = 0; e < C; ++e) ss += vd[ki][e] * vd[ki][e];
+            const double inv = 1.0 / std::sqrt(ss);
+            for (int e = 0; e < C; ++e) {
+                vd[ki][e] *= inv;
+                V[(size_t) ki * C + e] = (float) vd[ki][e];
+            }
+        }
+        float* dV = dev(V);
+        for (int pa = 0; pa < 2; ++pa) {
+            const bool post_add = pa != 0;
+            for (int with_res = 0; with_res < 2; ++with_res) {
+                std::vector<double> wk((size_t) T * C);
+                for (int t = 0; t < T; ++t) {
+                    std::vector<double> row(C);
+                    for (int e = 0; e < C; ++e) {
+                        const size_t idx = (size_t) t * C + e;
+                        row[e] = (double) y[idx] + (post_add && with_res ? (double) res[idx] : 0.0);
+                    }
+                    for (int ki = 0; ki < K; ++ki) {
+                        double dot = 0;
+                        for (int e = 0; e < C; ++e) dot += (double) V[(size_t) ki * C + e] * row[e];
+                        for (int e = 0; e < C; ++e) row[e] -= (double) scale * dot * (double) V[(size_t) ki * C + e];
+                    }
+                    for (int e = 0; e < C; ++e) {
+                        const size_t idx = (size_t) t * C + e;
+                        wk[idx] = row[e] + (!post_add && with_res ? (double) res[idx] : 0.0);
+                    }
+                }
+                CU(cudaMemcpy(dy2, y.data(), y.size() * sizeof(float), cudaMemcpyHostToDevice));
+                k::project_res_k(dy2, dV, K, scale, with_res ? dres : nullptr, post_add, T, C, 0);
+                const auto gk = host(dy2, wk.size());
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "project_res_k K=%d %s%s", K, post_add ? "stream" : "write",
+                              with_res ? "+res" : "");
+                expect(nm, gk, wk, 2e-5);
+                if (with_res) {
+                    // T=1 bit invariance vs T=9
+                    const int t = 4;
+                    float* d1 = dev(std::vector<float>(y.begin() + (size_t) t * C, y.begin() + (size_t) (t + 1) * C));
+                    float* dres1 = dev(std::vector<float>(res.begin() + (size_t) t * C, res.begin() + (size_t) (t + 1) * C));
+                    k::project_res_k(d1, dV, K, scale, dres1, post_add, 1, C, 0);
+                    const auto one = host(d1, C);
+                    bool same = std::memcmp(one.data(), gk.data() + (size_t) t * C, (size_t) C * sizeof(float)) == 0;
+                    std::snprintf(nm, sizeof nm, "project_res_k K=%d %s: bits independent of T", K,
+                                  post_add ? "stream" : "write");
+                    expect_true(nm, same);
+                    cudaFree(d1), cudaFree(dres1);
+                }
+            }
+            // scale=1 orthogonality on post-add stream: |V[k] . y_out| < 1e-5 for all k and all t
+            if (post_add) {
+                CU(cudaMemcpy(dy2, y.data(), y.size() * sizeof(float), cudaMemcpyHostToDevice));
+                k::project_res_k(dy2, dV, K, 1.0f, dres, true, T, C, 0);
+                const auto g1 = host(dy2, want.size());
+                double max_dot = 0.0;
+                for (int t = 0; t < T; ++t)
+                    for (int ki = 0; ki < K; ++ki) {
+                        double dot = 0;
+                        for (int e = 0; e < C; ++e) dot += (double) V[(size_t) ki * C + e] * g1[(size_t) t * C + e];
+                        max_dot = std::max(max_dot, std::fabs(dot));
+                    }
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "project_res_k K=%d scale=1 orthogonal (max %.2g)", K, max_dot);
+                expect_true(nm, max_dot < 1e-4);
+            }
+        }
+        cudaFree(dV);
+    }
     cudaFree(dy), cudaFree(dr), cudaFree(dres), cudaFree(dy2);
 }
 
@@ -600,15 +682,17 @@ void fix_iq1m_d(uint8_t* blk) {
 void test_decode() {
     const int types[] = {k::kNVFP4,    k::kQ8_0,    k::kQ5_K,     k::kQ6_K,    k::kIQ3_XXS, k::kIQ4_XS,
                          k::kQ4_K,     k::kIQ2_XXS, k::kIQ2_XS,   k::kIQ2_S,   k::kIQ3_S,   k::kIQ4_NL,
-                         k::kIQ1_S,    k::kIQ1_M};
-    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS",
-                           "Q4_K",  "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_S", "IQ4_NL", "IQ1_S", "IQ1_M"};
-    for (int ti = 0; ti < 14; ++ti) {
+                         k::kIQ1_S,    k::kIQ1_M,   k::kQ2_0,     k::kBF16};
+    const char* names[] = {"NVFP4", "Q8_0",   "Q5_K",  "Q6_K",   "IQ3_XXS", "IQ4_XS",
+                           "Q4_K",  "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_S",  "IQ4_NL",
+                           "IQ1_S", "IQ1_M",  "Q2_0",  "BF16"};
+    for (int ti = 0; ti < 16; ++ti) {
+        const auto rng_save = rng;
         const int type = types[ti], bv = k::block_values(type);
-        const size_t bb = k::block_bytes(type), nblk = 777, n = nblk * bv;
+        const size_t bb = k::block_bytes(type), nblk = type == k::kBF16 ? 777 * 32 : 777, n = nblk * bv;
         std::vector<uint8_t> raw(nblk * bb);
         for (auto& b : raw) b = (uint8_t) rng();
-        // the F16 scales: finite and moderate (random bits would give inf / nan scales)
+        // the F16 / BF16 scales or values: finite and moderate (random bits would give inf / nan)
         for (size_t b = 0; b < nblk; ++b) {
             auto fix = [&](size_t off) {
                 uint8_t* p = raw.data() + b * bb + off;
@@ -616,15 +700,21 @@ void test_decode() {
                 h = (uint16_t) ((h & 0x83FF) | ((uint16_t) (8 + (h >> 10) % 8) << 10));
                 p[0] = (uint8_t) h, p[1] = (uint8_t) (h >> 8);
             };
-            if (type == k::kQ8_0) fix(0);
+            if (type == k::kQ8_0 || type == k::kQ2_0) fix(0);
             if (type == k::kQ5_K) fix(0), fix(2);
             if (type == k::kQ6_K) fix(208);
-        if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
+            if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
             if (type == k::kQ4_K) fix(0), fix(2);
             if (type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S || type == k::kIQ3_S ||
                 type == k::kIQ4_NL || type == k::kIQ1_S)
                 fix(0);
             if (type == k::kIQ1_M) fix_iq1m_d(raw.data() + b * bb);
+            if (type == k::kBF16) {
+                uint8_t* p = raw.data() + b * 2;
+                uint16_t h = (uint16_t) (p[0] | (p[1] << 8));
+                h = (uint16_t) ((h & 0x807Fu) | ((uint16_t) (120 + ((h >> 7) & 15)) << 7));
+                p[0] = (uint8_t) h, p[1] = (uint8_t) (h >> 8);
+            }
         }
         std::vector<float> hostv(n);
         k::decode_host(type, raw.data(), n, hostv.data());
@@ -654,6 +744,7 @@ void test_decode() {
             expect_true("decode NVFP4: the format's definition", def);
         }
         cudaFree(dr), cudaFree(d32), cudaFree(d16);
+        if (ti >= 14) rng = rng_save;   // (preserve shared rng sequence for downstream upstream tests)
     }
 }
 
@@ -669,7 +760,7 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
             h = (uint16_t) ((h & 0x83FF) | ((uint16_t) (8 + (h >> 10) % 8) << 10));
             p[0] = (uint8_t) h, p[1] = (uint8_t) (h >> 8);
         };
-        if (type == k::kQ8_0) fix(0);
+        if (type == k::kQ8_0 || type == k::kQ2_0) fix(0);
         if (type == k::kQ5_K) fix(0), fix(2);
         if (type == k::kQ6_K) fix(208);
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
@@ -678,6 +769,12 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
             type == k::kIQ4_NL || type == k::kIQ1_S)
             fix(0);
         if (type == k::kIQ1_M) fix_iq1m_d(raw.data() + b * bb);
+        if (type == k::kBF16) {
+            uint8_t* p = raw.data() + b * 2;
+            uint16_t h = (uint16_t) (p[0] | (p[1] << 8));
+            h = (uint16_t) ((h & 0x807Fu) | ((uint16_t) (120 + ((h >> 7) & 15)) << 7));
+            p[0] = (uint8_t) h, p[1] = (uint8_t) (h >> 8);
+        }
     }
     return raw;
 }
@@ -923,6 +1020,24 @@ void ggml_iq1_m(const uint8_t* x, float* y, size_t k) {
         }
     }
 }
+// ggml's dequantize_row_q2_0 (GGML_TYPE_Q2_0 = 42, QK2_0 = 64: fp16 d + qs[16], codes 0..3 -> -1..+2)
+void ggml_q2_0(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 64; ++i) {
+        const uint8_t* b = x + i * 18;
+        const float d = h2f_host((uint16_t) (b[0] | (b[1] << 8)));
+        const uint8_t* qs = b + 2;
+        for (int j = 0; j < 64; ++j) {
+            const int q = (qs[j / 4] >> ((j % 4) * 2)) & 0x3;
+            y[i * 64 + j] = (float) (q - 1) * d;
+        }
+    }
+}
+void ggml_bf16(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k; ++i) {
+        const uint32_t u = ((uint32_t) x[2 * i] | ((uint32_t) x[2 * i + 1] << 8)) << 16;
+        std::memcpy(&y[i], &u, 4);
+    }
+}
 void test_iq_ref() {
     struct Ref {
         int type;
@@ -933,8 +1048,10 @@ void test_iq_ref() {
                         {k::kQ4_K, ggml_q4_K, "Q4_K"},         {k::kIQ2_XXS, ggml_iq2_xxs, "IQ2_XXS"},
                         {k::kIQ2_XS, ggml_iq2_xs, "IQ2_XS"},   {k::kIQ2_S, ggml_iq2_s, "IQ2_S"},
                         {k::kIQ3_S, ggml_iq3_s, "IQ3_S"},     {k::kIQ4_NL, ggml_iq4_nl, "IQ4_NL"},
-                        {k::kIQ1_S, ggml_iq1_s, "IQ1_S"},     {k::kIQ1_M, ggml_iq1_m, "IQ1_M"}};
+                        {k::kIQ1_S, ggml_iq1_s, "IQ1_S"},     {k::kIQ1_M, ggml_iq1_m, "IQ1_M"},
+                        {k::kQ2_0, ggml_q2_0, "Q2_0"},        {k::kBF16, ggml_bf16, "BF16"}};
     for (const Ref& r : refs) {
+        const auto rng_save = rng;
         const size_t n = 256 * 333;
         auto raw = rand_blocks(r.type, n);
         std::vector<float> want(n), got(n);
@@ -943,6 +1060,7 @@ void test_iq_ref() {
         char name[64];
         std::snprintf(name, sizeof name, "decode_host %s = ggml", r.name);
         expect(name, got, std::vector<double>(want.begin(), want.end()), 0.0, 0.0);
+        if (r.type == k::kQ2_0 || r.type == k::kBF16) rng = rng_save;
     }
 }
 
@@ -967,8 +1085,11 @@ void test_experts_mv() {
                           {k::kIQ1_S, k::kIQ1_S, k::kIQ1_S, "IQ1_S"},
                           {k::kIQ1_M, k::kIQ1_M, k::kIQ1_M, "IQ1_M"},
                           {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_S, "IQ2_XXS / IQ1_S"},
-                          {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_M, "IQ2_XXS / IQ1_M"}};
+                          {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_M, "IQ2_XXS / IQ1_M"},
+                          {k::kIQ2_S, k::kIQ2_S, k::kQ2_0, "IQ2_S / Q2_0"},
+                          {k::kIQ3_S, k::kIQ3_S, k::kQ2_0, "IQ3_S / Q2_0"}};
     for (const Case& cs : cases) {
+        const auto rng_save = rng;
         const int E = 3;
         auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C),
              d = rand_blocks(cs.td, (size_t) E * C * F);
@@ -1035,6 +1156,7 @@ void test_experts_mv() {
         std::snprintf(name, sizeof name, "experts_down S=1 %s", cs.name);
         expect(name, host(dy, C), std::vector<double>(want_y.begin(), want_y.begin() + C), 2e-4, 2e-3);
         cudaFree(dpool), cudaFree(dblob), cudaFree(dx), cudaFree(dgu), cudaFree(dy), cudaFree(dtok), cudaFree(dh);
+        if (cs.td == k::kQ2_0) rng = rng_save;
     }
 }
 
@@ -1051,11 +1173,13 @@ void test_experts_grouped() {
                             {k::kIQ2_S, k::kIQ3_S, k::kIQ4_NL},
                             {k::kQ4_K, k::kQ4_K, k::kNVFP4},
                             {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_S},
-                            {k::kIQ1_S, k::kIQ1_M, k::kIQ1_M}};
+                            {k::kIQ1_S, k::kIQ1_M, k::kIQ1_M},
+                            {k::kIQ2_S, k::kIQ3_S, k::kQ2_0}};
     const char* tnames[] = {"NVFP4", "Q5_K/Q6_K", "Q8_0", "Q8_0/NVFP4/Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K",
                             "IQ2_XXS/IQ2_XS/NVFP4", "IQ2_S/IQ3_S/IQ4_NL", "Q4_K/NVFP4", "IQ2_XXS/IQ1_S",
-                            "IQ1_S/IQ1_M"};
-    for (int ti = 0; ti < 11; ++ti) {
+                            "IQ1_S/IQ1_M", "IQ2_S/IQ3_S/Q2_0"};
+    for (int ti = 0; ti < 12; ++ti) {
+        const auto rng_save = rng;
         const auto& ty = types[ti];
         auto g = rand_blocks(ty[0], (size_t) E * F * C), u = rand_blocks(ty[1], (size_t) E * F * C),
              d = rand_blocks(ty[2], (size_t) E * C * F);
@@ -1126,6 +1250,7 @@ void test_experts_grouped() {
         for (void* q : {(void*) dpool, (void*) dblob, (void*) dgb, (void*) dtok, (void*) dgn, (void*) dgt, (void*) dgr,
                         (void*) dx, (void*) gu1, (void*) gu2, (void*) y1, (void*) y2, (void*) dh})
             cudaFree(q);
+        if (ti >= 11) rng = rng_save;
     }
 }
 
@@ -1184,8 +1309,11 @@ void test_mv_blocks() {
         {k::kIQ4_NL, 1031, 4608, "IQ4_NL N=1031"},
         {k::kIQ1_S, 1031, 4608, "IQ1_S N=1031"},
         {k::kIQ1_M, 513, 4608, "IQ1_M N=513"},
+        {k::kQ2_0, 513, 2304, "Q2_0 N=513"},
+        {k::kBF16, 256, 2304, "BF16 N=256"},
     };
     for (const Case& cs : cases) {
+        const auto rng_save = rng;
         const int N = cs.N, K = cs.K;
         auto raw = rand_blocks(cs.type, (size_t) N * K);
         auto x = fvec(K, 2.0f);
@@ -1226,6 +1354,7 @@ void test_mv_blocks() {
             cudaFree(dxt), cudaFree(dyt), cudaFree(dy1);
         }
         cudaFree(dw), cudaFree(dx), cudaFree(dy);
+        if (cs.type == k::kQ2_0 || cs.type == k::kBF16) rng = rng_save;
     }
 }
 

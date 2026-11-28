@@ -33,7 +33,7 @@
 #include "maya/spec/suffix_drafter.hpp"
 #include "../ds4/ds4_watchdog.hpp"   // (--serve's heartbeat rule, maya-ds4's)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: tools/ablate_fit.py's read-out)
-#include "../mm3/mm3_ablate.hpp"   // (--ablate's direction file: the control vector's loader)
+#include "ik2_ablate.hpp"               // (--ablate's direction file: single-dir or multi-dir per-layer / per-visit bank)
 #ifdef MAYA_USE_HIP
 #include "ds4_lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
 #endif
@@ -1438,57 +1438,84 @@ void conv_rec(Layer& Ly, int which, const float* x, const float* hist, int T, in
     CU(cudaMemcpyAsync(Ly.rec_x[which], x, (size_t) T * Cc * 4, cudaMemcpyDeviceToDevice, g_s));
 }
 
-// ---- refusal ablation (--ablate FILE, docs/SETTINGS.md "Refusal ablation per request"): a unit direction r [C]
-// projected out of every residual write of every layer VISIT - the attention's (the short conv's output, before it
-// joins the stream or starts a block) and the MoE's - y <- y - scale * r (r . y), so a looped core's three passes each
-// project their own writes.  Per conversation (GEN ablate=0|1; a --parallel slot each): a conversation that does not
-// ask runs the launches it always did.  The drafter only proposes, the main layers check every draft.
+// ---- refusal ablation (--ablate FILE, docs/SETTINGS.md "Refusal ablation per request"): one or more unit directions
+// projected out of residual writes (writes / writes_moe) or post-add residual streams (stream_both / stream_moe),
+// shared, per physical layer, per visit, or per visit+site (ik2_ablate.hpp).  Unsteered points run with zero overhead.
+// Per conversation (GEN ablate=0|1; a --parallel slot each): a conversation that does not ask runs the launches it
+// always did.  The drafter only proposes, the main layers check every draft.
 int g_slot_cur = 0;   // (--parallel: the conversation bound to the visits)
 int g_cur = -1;       // (the GPU in use: use_dev)
 namespace abl {
 constexpr int kSlots = 16;
-bool loaded = false;                 // a direction is loaded (INFO ablate=1)
+bool loaded = false;                 // a direction bank is loaded (INFO ablate=1)
 bool on[kSlots] = {};                // per conversation slot: its forwards project it out
 bool dflt = true;                    // --ablate-default (the server starts the engine with off)
+ik2::ablate::Bank bank;              // loaded direction bank (single-dir or multi-dir per-layer / per-visit)
 float scale = 1.0f;
-std::vector<float> dir;
-std::vector<float*> dev;             // a copy on each GPU
+std::vector<float*> dev;             // bank.dirs on each GPU: [n_points][K][dim]
 std::string what;
 std::string path;                    // --ablate FILE (empty: none)
 int layer = 0;                       // --ablate-layer N (0: the file's only direction)
 float want_scale = 0.0f;             // --ablate-scale F (0: the file's)
 inline bool cur() { return loaded && on[g_slot_cur]; }
 inline bool row(int slot) { return loaded && slot >= 0 && slot < kSlots && on[slot]; }
+inline bool cap_stream() {
+    static const bool v = [] {
+        const char* e = std::getenv("MAYA_ABLATE_CAPTURE_STREAM");
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0;
+    }();
+    return v;
+}
+inline bool wants_slot(int slot, int vis, int layer, bool is_moe) {
+    return row(slot) && (maya::ablcap::on() || bank.point_steered(vis, layer, is_moe));
+}
+inline bool wants(int vis, int layer, bool is_moe) { return wants_slot(g_slot_cur, vis, layer, is_moe); }
+inline const float* ptr(int vis, int layer, bool is_moe) {
+    if (dev.empty()) return nullptr;
+    const int p = bank.point_index(vis, layer, is_moe);
+    return dev[(size_t) std::max(0, g_cur)] + (size_t) p * bank.K * bank.dim;
+}
 }  // namespace abl
-inline const float* abl_r() { return abl::dev.empty() ? nullptr : abl::dev[(size_t) std::max(0, g_cur)]; }
-// y [T][C] is a residual write (the conv's output, res not added): project it (or, in a fitting run, read it out and
-// add res alone - the plain model's answer), then add res (null: none).  In place.
-void abl_write(float* y, const float* res, int T, int C, bool ablating = true) {
+// y [T][C] is a residual write (the conv's output, res not added): project it (or the post-add stream when
+// bank.post_add() is set; or, in a fitting run, read out the write or post-add stream and keep the plain model's
+// answer), then leave the post-add stream in y.  In place.
+void abl_write(float* y, const float* res, int T, int C, int vis, int layer, bool is_moe, bool ablating = true) {
+    const float* vp = abl::ptr(vis, layer, is_moe);
     if (!ablating) {
-        if (res != nullptr) k::project_res(y, abl_r(), 0.0f, res, T, C, g_s);
+        if (res != nullptr) k::project_res(y, vp, 0.0f, res, T, C, g_s);
         return;
     }
     if (maya::ablcap::on()) {
-        maya::ablcap::put(y, T, C, g_s);
-        k::project_res(y, abl_r(), 0.0f, res, T, C, g_s);
+        if (abl::cap_stream()) {
+            if (res != nullptr) k::project_res(y, vp, 0.0f, res, T, C, g_s);
+            maya::ablcap::put(y, T, C, g_s);
+        } else {
+            maya::ablcap::put(y, T, C, g_s);
+            if (res != nullptr) k::project_res(y, vp, 0.0f, res, T, C, g_s);
+        }
         return;
     }
-    k::project_res(y, abl_r(), abl::scale, res, T, C, g_s);
+    if (!abl::bank.point_steered(vis, layer, is_moe)) {
+        if (res != nullptr) k::project_res(y, vp, 0.0f, res, T, C, g_s);
+        return;
+    }
+    k::project_res_k(y, vp, abl::bank.K, abl::scale, res, abl::bank.post_add(), T, C, g_s);
 }
 // the short conv with its residual (res null: none) into out [T][C]; ablating: the conv alone, projected, then the
-// residual added (the fused kernel's sum split in two where the write must be seen)
-void conv_write(const float* x, float* hist, const float* w, int T, int C, const float* res, float* out) {
-    if (!abl::cur()) {
+// residual added (the fused kernel's sum split in two where the write or stream must be projected / captured)
+void conv_write(const float* x, float* hist, const float* w, int T, int C, const float* res, float* out, int vis,
+                int layer, bool is_moe) {
+    if (!abl::wants(vis, layer, is_moe)) {
         k::conv4_res(x, hist, w, nullptr, 0, T, C, res, out, g_s);
         return;
     }
     k::conv4_res(x, hist, w, nullptr, 0, T, C, nullptr, out, g_s);
-    abl_write(out, res, T, C);
+    abl_write(out, res, T, C, vis, layer, is_moe);
 }
 // one token's MoE write: the combine and the conv after it (W.y32 -> W.h, the stream W.r added), `ablating` as above
-void combine_write(const Work& W, const Layer& Ly, int K, int C, bool ablating) {
+void combine_write(const Work& W, const Layer& Ly, int K, int C, int vis, int layer, bool ablating) {
     k::moe_combine_conv(W.y32, W.inv, W.wt, K, C, Ly.h_mlp, Ly.sc_mlp, ablating ? nullptr : W.r, W.h, g_s);
-    if (ablating) abl_write(W.h, W.r, 1, C);
+    if (ablating) abl_write(W.h, W.r, 1, C, vis, layer, true);
 }
 
 // The pictures of the request running (GENI): the image encoder's rows (maya-vision's SVE1 records, [n][C] F32), each
@@ -1671,7 +1698,7 @@ void kv_swing(Model& M, bool to_host, int pos) {
 // h_in ([T][C]) is unmodified and acts as the residual input; when l % c.block == 0, it is saved to blk(nb).
 // msg: a looped core's later pass - the layer's messages [4][T][C] (q's, k's, v's, the MoE's), which gate its q, k and
 // v inputs before their norms (so a sliding layer too projects each from its own input).
-void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const float* h_in, const int* pos_p, int nb,
+void run_layer_attn(const Model& M, Layer& Ly, int l, int vis, int T, int pos0, const float* h_in, const int* pos_p, int nb,
                     size_t blk_off, float* r_out, Work& W, const float* msg = nullptr) {
     const Config& c = M.c;
     const int C = c.C;
@@ -2031,9 +2058,9 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     conv_rec(Ly, 2, W.tmp, Ly.h_attn, T, C);
     if (l % c.block == 0) {
         CU(cudaMemcpyAsync(blk(nb), h_in, TC * 4, cudaMemcpyDeviceToDevice, g_s));
-        conv_write(W.tmp, Ly.h_attn, Ly.sc_attn, T, C, nullptr, r_out);
+        conv_write(W.tmp, Ly.h_attn, Ly.sc_attn, T, C, nullptr, r_out, vis, l, false);
     } else {
-        conv_write(W.tmp, Ly.h_attn, Ly.sc_attn, T, C, h_in, r_out);
+        conv_write(W.tmp, Ly.h_attn, Ly.sc_attn, T, C, h_in, r_out, vis, l, false);
     }
 }
 
@@ -2180,7 +2207,7 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
              const float* sg, const float* su, const float* wtr);
 void pf1_add(Work& W, int T, int C);
 
-void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq16, const int* top, const float* w,
+void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uint16_t* xq16, const int* top, const float* w,
                      const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, S = T * c.K;
@@ -2607,7 +2634,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     g_pf.lap(g_pf.experts);
     t_exp += now() - te0;
     conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-    conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, r_in, h_out);
+    conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, r_in, h_out, vis, l, true);
 }
 
 void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, const float* h_in, Work& W,
@@ -3169,27 +3196,40 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         float *q_p, *k_p, *v_p, *r_p, *gate_p, *kd_p = nullptr, *vd_p = nullptr;
         // (k's and v's short convs ride their products' launches - mv1c - and the sinks the clips' launch below)
         if (Ly.sliding) {
-            const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
             q_p = W.qkv, k_p = q_p + HD, v_p = k_p + KD, r_p = v_p + KD, gate_p = r_p + HR;
-            if (!sep) {
-                mv1c(m, W.xq, W.qkv, k::MvConv{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
-                     k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
-            } else if (m.q8) {   // (q, k and v each with its input: k's and v's rows take theirs, one launch)
-                k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, W.xq, W.qkv,
-                               k::MvConv{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
-                               k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv}, g_s,
-                               k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD});
+            if (Ly.wqkvrg.N > 0) {
+                const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
+                if (!sep) {
+                    mv1c(m, W.xq, W.qkv, k::MvConv{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
+                         k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
+                } else if (m.q8) {   // (q, k and v each with its input: k's and v's rows take theirs, one launch)
+                    k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, W.xq, W.qkv,
+                                   k::MvConv{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
+                                   k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv}, g_s,
+                                   k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD});
+                } else {
+                    mv1(mat_rows(m, 0, HD), W.xq, W.qkv);
+                    mv1c(mat_rows(m, HD, KD), W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv});
+                    mv1c(mat_rows(m, HD + KD, KD), W.xv, v_p,
+                         k::MvConv{0, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
+                    mv1(mat_rows(m, HD + 2 * KD, m.N - HD - 2 * KD), W.xq, W.qkv + HD + 2 * KD);
+                }
             } else {
-                mv1(mat_rows(m, 0, HD), W.xq, W.qkv);
-                mv1c(mat_rows(m, HD, KD), W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv});
-                mv1c(mat_rows(m, HD + KD, KD), W.xv, v_p,
-                     k::MvConv{0, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
-                mv1(mat_rows(m, HD + 2 * KD, m.N - HD - 2 * KD), W.xq, W.qkv + HD + 2 * KD);
+                mv1(Ly.wq, W.xq, q_p);
+                mv1c(Ly.wk, sep ? W.xk : W.xq, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv});
+                mv1c(Ly.wv, sep ? W.xv : W.xq, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
+                mv1(Ly.wr, W.xq, r_p);
+                mv1(Ly.wgate, W.xq, gate_p);
             }
         } else {
-            const Mat& m = Ly.wqrg;     // q | r | gate
-            mv1(m, W.xq, W.qkv);
             q_p = W.qkv, r_p = q_p + HD, gate_p = r_p + HR;
+            if (Ly.wqrg.N > 0) {
+                mv1(Ly.wqrg, W.xq, W.qkv);
+            } else {
+                mv1(Ly.wq, W.xq, q_p);
+                mv1(Ly.wr, W.xq, r_p);
+                mv1(Ly.wgate, W.xq, gate_p);
+            }
             k_p = W.kk, v_p = W.vv, kd_p = W.dyn, vd_p = W.dyn + (size_t) c.KV * 4;
             k::mv_f16(Ly.sc_k_dyn16, c.KV * 4, C, W.xk, kd_p, g_s);
             k::mv_f16(Ly.sc_v_dyn16, c.KV * 4, C, W.xv, vd_p, g_s);
@@ -3268,9 +3308,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
-        const bool ab = abl::cur();   // (--ablate: the conv's output alone, projected, then the stream added)
+        const bool ab = abl::wants(vis, l, false);   // (--ablate: the conv's output alone, projected, then the stream added)
         mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first || ab ? nullptr : W.h, W.r});
-        if (ab) abl_write(W.r, first ? nullptr : W.h, 1, C);
+        if (ab) abl_write(W.r, first ? nullptr : W.h, 1, C, vis, l, false);
         if (first) ++nb;
         // the MoE: its input, the router and the picks' tables on the device, the experts
         {
@@ -3319,7 +3359,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                  c.up_cap, g_offs.hx, g_s);
                 k::off_down_x(W.blob, g_offs.cls, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], g_offs.hx, C, c.F, W.y32, g_s);
                 k::off_lane_wait(g_offs.ls, g_offs.done_d, C, W.y32, g_s);
-                combine_write(W, Ly, c.K, C, abl::cur());
+                combine_write(W, Ly, c.K, C, vis, l, abl::wants(vis, l, true));
                 continue;
             }
             k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
@@ -3342,7 +3382,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
             two_take(M, W);
         }
-        combine_write(W, Ly, c.K, C, abl::cur());
+        combine_write(W, Ly, c.K, C, vis, l, abl::wants(vis, l, true));
     }
     if (out_mode == OutMode::kNone) return;
     {   // the head
@@ -4062,6 +4102,7 @@ void block_init(Model& M) {
     g_blk.n_recs = (int) recs.size();
     g_blk.recs = dalloc<k::ConvRec>(recs.size());
     CU(cudaMemcpy(g_blk.recs, recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
+    k::mv_blocks_rows_init();   // (allocate Q6_K window scratch outside CUDA graph capture)
     g_blk.ready = true;
 }
 
@@ -4260,26 +4301,39 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         int q_ld, r_ld, gate_ld;
         const bool ex = g_block_exact;
         if (Ly.sliding) {
-            const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
-            const int N = m.N;
-            if (ex && !sep) {
-                exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
-            } else if (ex && m.q8 && k::mv_q8p_cols_alts(m.K, T, k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD})) {
-                // (q, k and v each with its input, as mv_q8p_conv's alternative inputs: one launch, not four)
-                k::mv_q8p_cols(m.q8, m.q8d, N, m.K, W.xq, C, T, W.qkv, N, g_s, k::MvAlt{W.xk, HD, KD},
-                               k::MvAlt{W.xv, HD + KD, KD});
-            } else if (ex) {
-                exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
-                exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
-                exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
-                exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
-            } else if (!sep) {
-                tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+            const int N = Ly.wqkvrg.N > 0 ? Ly.wqkvrg.N : (HD + 2 * KD + HR + HD);
+            if (Ly.wqkvrg.N > 0) {
+                const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
+                const bool use_ex = ex || !m.q8;
+                if (use_ex && !sep) {
+                    exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
+                } else if (use_ex && m.q8 && k::mv_q8p_cols_alts(m.K, T, k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD})) {
+                    // (q, k and v each with its input, as mv_q8p_conv's alternative inputs: one launch, not four)
+                    k::mv_q8p_cols(m.q8, m.q8d, N, m.K, W.xq, C, T, W.qkv, N, g_s, k::MvAlt{W.xk, HD, KD},
+                                   k::MvAlt{W.xv, HD + KD, KD});
+                } else if (use_ex) {
+                    exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
+                    exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
+                    exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
+                    exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+                } else if (!sep) {
+                    tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+                } else {
+                    tile_rows(m, 0, HD, W.x16, T, W.qkv, N);
+                    tile_rows(m, HD, KD, W.xk16, T, W.qkv + HD, N);
+                    tile_rows(m, HD + KD, KD, W.xv16, T, W.qkv + HD + KD, N);
+                    tile_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.x16, T, W.qkv + HD + 2 * KD, N);
+                }
             } else {
-                tile_rows(m, 0, HD, W.x16, T, W.qkv, N);
-                tile_rows(m, HD, KD, W.xk16, T, W.qkv + HD, N);
-                tile_rows(m, HD + KD, KD, W.xv16, T, W.qkv + HD + KD, N);
-                tile_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.x16, T, W.qkv + HD + 2 * KD, N);
+                auto proj_rows = [&](const Mat& mt, const float* x32, const uint16_t* x16, float* dst) {
+                    if (ex || !mt.q8) exact_rows(mt, 0, mt.N, x32, C, T, dst, N);
+                    else tile_rows(mt, 0, mt.N, x16, T, dst, N);
+                };
+                proj_rows(Ly.wq, W.xq, W.x16, W.qkv);
+                proj_rows(Ly.wk, sep ? W.xk : W.xq, sep ? W.xk16 : W.x16, W.qkv + HD);
+                proj_rows(Ly.wv, sep ? W.xv : W.xq, sep ? W.xv16 : W.x16, W.qkv + HD + KD);
+                proj_rows(Ly.wr, W.xq, W.x16, W.qkv + HD + 2 * KD);
+                proj_rows(Ly.wgate, W.xq, W.x16, W.qkv + HD + 2 * KD + HR);
             }
             q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
             q_ld = r_ld = gate_ld = N;
@@ -4294,23 +4348,30 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                               Ly.rec_old[1], Ly.rec_x[1], g_s);
             }
         } else {
-            const Mat& m = Ly.wqrg;     // q | r | gate
-            const int N = m.N;
-            if (ex) exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
-            else tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+            const int N = Ly.wqrg.N > 0 ? Ly.wqrg.N : (HD + HR + HD);
+            if (Ly.wqrg.N > 0) {
+                const Mat& m = Ly.wqrg;     // q | r | gate
+                if (ex || !m.q8) exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
+                else tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+            } else {
+                auto proj_rows = [&](const Mat& mt, float* dst) {
+                    if (ex || !mt.q8) exact_rows(mt, 0, mt.N, W.xq, C, T, dst, N);
+                    else tile_rows(mt, 0, mt.N, W.x16, T, dst, N);
+                };
+                proj_rows(Ly.wq, W.qkv);
+                proj_rows(Ly.wr, W.qkv + HD);
+                proj_rows(Ly.wgate, W.qkv + HD + HR);
+            }
             q_p = W.qkv, r_p = W.qkv + HD, gate_p = r_p + HR;
             q_ld = r_ld = gate_ld = N;
             const int DL = c.KV * 4;
             float *kd = W.dyn, *vd = W.dyn + (size_t) T * DL;
             k::mv_f16_rows(Ly.sc_k_dyn16, DL, C, W.xk, C, T, kd, DL, g_s);
             k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
-            if (ex) {
-                exact_rows(Ly.wk, 0, KD, W.xk, C, T, W.kk, KD);
-                exact_rows(Ly.wv, 0, KD, W.xv, C, T, W.vv, KD);
-            } else {
-                tile_rows(Ly.wk, 0, KD, W.xk16, T, W.kk, KD);
-                tile_rows(Ly.wv, 0, KD, W.xv16, T, W.vv, KD);
-            }
+            if (ex || !Ly.wk.q8) exact_rows(Ly.wk, 0, KD, W.xk, C, T, W.kk, KD);
+            else tile_rows(Ly.wk, 0, KD, W.xk16, T, W.kk, KD);
+            if (ex || !Ly.wv.q8) exact_rows(Ly.wv, 0, KD, W.xv, C, T, W.vv, KD);
+            else tile_rows(Ly.wv, 0, KD, W.xv16, T, W.vv, KD);
             if (g_blk_fuse) {
                 k::conv_block2(W.kk, Ly.h_k, Ly.sc_k, kd, W.kconv, Ly.rec_old[0], Ly.rec_x[0], W.vv, Ly.h_v, Ly.sc_v, vd,
                                W.vconv, Ly.rec_old[1], Ly.rec_x[1], KD, DL, c.KV, T, KD, KD, g_s);
@@ -4406,12 +4467,12 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
-        if (ex) exact_rows(Ly.wo, 0, C, W.o, HD, T, W.tmp, C);
+        if (ex || !Ly.wo.q8) exact_rows(Ly.wo, 0, C, W.o, HD, T, W.tmp, C);
         else tile_rows(Ly.wo, 0, C, W.x16, T, W.tmp, C);
-        bool ab = abl::cur();   // (--ablate: as the token path's - the conv alone, projected, the stream added)
+        bool ab = abl::wants(vis, l, false);   // (--ablate: as the token path's - the conv alone, projected, the stream added)
         k::conv_block(W.tmp, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, 0, T, C, first || ab ? nullptr : W.h, C, W.r, C,
                       Ly.rec_old[2], Ly.rec_x[2], g_s);
-        if (ab) abl_write(W.r, first ? nullptr : W.h, T, C);
+        if (ab) abl_write(W.r, first ? nullptr : W.h, T, C, vis, l, false);
         if (first) ++nb;
         // the MoE: its input, the router, the picks grouped by expert on the device, the experts
         {
@@ -4490,10 +4551,10 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         // (the experts' combine and the conv after it stay two launches: as one - a thread a channel, walking the
         //  tokens' picks - it took 9.4 us where the two take 7)
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
-        ab = abl::cur();   // (the MoE write, as the attention write above)
+        ab = abl::wants(vis, l, true);   // (the MoE write, as the attention write above)
         k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, ab ? nullptr : W.r, C, W.h, C, Ly.rec_old[3],
                       Ly.rec_x[3], g_s);
-        if (ab) abl_write(W.h, W.r, T, C);
+        if (ab) abl_write(W.h, W.r, T, C, vis, l, true);
     }
     if (out_mode == OutMode::kNone) return;
     {   // the head: every token's logits
@@ -4505,7 +4566,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TCb, cudaMemcpyDeviceToDevice, g_s));
-        if (g_block_exact) exact_rows(M.out_w, 0, c.n_rows, W.xq, C, T, W.logits, c.n_rows);
+        if (g_block_exact || !M.out_w.q8) exact_rows(M.out_w, 0, c.n_rows, W.xq, C, T, W.logits, c.n_rows);
         else tile_rows(M.out_w, 0, c.n_rows, W.x16, T, W.logits, c.n_rows);
         if (out_mode == OutMode::kArgmax) {
             k::argmax_rows(W.logits, c.n_rows, T, c.n_vocab, W.argmax_d, g_s);
@@ -4697,6 +4758,7 @@ void par_init(Model& M) {
     CU(cudaHostAlloc(&g_parb.cand_h, (size_t) kParMax * (2 + 2 * kCandCap) * 4, cudaHostAllocPortable));
     g_parb.cand_d = dalloc<int>((size_t) kParMax * (2 + 2 * kCandCap));
     if (c.n_pass > 1) g_parb.lp_msg = dalloc<float>((size_t) (c.core1 - c.core0) * 4 * kParMax * c.C);
+    k::mv_blocks_rows_init();   // (allocate Q6_K window scratch outside CUDA graph capture)
     g_parb.ready = true;
 }
 
@@ -4771,17 +4833,26 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         float *q_p, *r_p, *gate_p;
         int q_ld;
         if (Ly.sliding) {
-            const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
-            const int N = m.N;
-            if (!sep) {
-                exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
+            const int HR = c.H * c.d_rel;
+            const int N = Ly.wqkvrg.N > 0 ? Ly.wqkvrg.N : (HD + 2 * KD + HR + HD);
+            if (Ly.wqkvrg.N > 0) {
+                const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
+                if (!sep) {
+                    exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
+                } else {
+                    exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
+                    exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
+                    exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
+                    exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+                }
             } else {
-                exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
-                exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
-                exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
-                exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+                exact_rows(Ly.wq, 0, HD, W.xq, C, T, W.qkv, N);
+                exact_rows(Ly.wk, 0, KD, sep ? W.xk : W.xq, C, T, W.qkv + HD, N);
+                exact_rows(Ly.wv, 0, KD, sep ? W.xv : W.xq, C, T, W.qkv + HD + KD, N);
+                exact_rows(Ly.wr, 0, HR, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+                exact_rows(Ly.wgate, 0, HD, W.xq, C, T, W.qkv + HD + 2 * KD + HR, N);
             }
-            q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + (size_t) c.H * c.d_rel;
+            q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
             q_ld = N;
             for (int t = 0; t < T; ++t) {
                 const SlotVisit& S = g_slots[sl[t]][vis];
@@ -4791,10 +4862,16 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                               W.vconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
             }
         } else {
-            const Mat& m = Ly.wqrg;     // q | r | gate
-            const int N = m.N;
-            exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
-            q_p = W.qkv, r_p = W.qkv + HD, gate_p = r_p + (size_t) c.H * c.d_rel;
+            const int HR = c.H * c.d_rel;
+            const int N = Ly.wqrg.N > 0 ? Ly.wqrg.N : (HD + HR + HD);
+            if (Ly.wqrg.N > 0) {
+                exact_rows(Ly.wqrg, 0, N, W.xq, C, T, W.qkv, N);
+            } else {
+                exact_rows(Ly.wq, 0, HD, W.xq, C, T, W.qkv, N);
+                exact_rows(Ly.wr, 0, HR, W.xq, C, T, W.qkv + HD, N);
+                exact_rows(Ly.wgate, 0, HD, W.xq, C, T, W.qkv + HD + HR, N);
+            }
+            q_p = W.qkv, r_p = W.qkv + HD, gate_p = r_p + HR;
             q_ld = N;
             const int DL = c.KV * 4;
             float *kd = W.dyn, *vd = W.dyn + (size_t) T * DL;
@@ -4854,10 +4931,10 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
         exact_rows(Ly.wo, 0, C, W.o, HD, T, W.tmp, C);
         for (int t = 0; t < T; ++t) {
-            const bool ab = abl::row(sl[t]);   // (--ablate: this row's conversation asks)
+            const bool ab = abl::wants_slot(sl[t], vis, l, false);   // (--ablate: this row's conversation asks)
             k::conv_block(W.tmp + (size_t) t * C, C, g_slots[sl[t]][vis].h_attn, Ly.sc_attn, nullptr, 0, 0, 1, C,
                           first || ab ? nullptr : W.h + (size_t) t * C, C, W.r + (size_t) t * C, C, nullptr, nullptr, g_s);
-            if (ab) abl_write(W.r + (size_t) t * C, first ? nullptr : W.h + (size_t) t * C, 1, C);
+            if (ab) abl_write(W.r + (size_t) t * C, first ? nullptr : W.h + (size_t) t * C, 1, C, vis, l, false);
         }
         if (first) ++nb;
         // the MoE: its input and the router for all rows, then each row's experts as the one-token path's
@@ -4894,10 +4971,10 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                                           c.gate_cap, c.up_cap, W.h16, g_s);
                 k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
             }
-            const bool ab = abl::row(sl[t]);
+            const bool ab = abl::wants_slot(sl[t], vis, l, true);
             k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
                                 ab ? nullptr : W.r + (size_t) t * C, W.h + (size_t) t * C, g_s);
-            if (ab) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C);
+            if (ab) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C, vis, l, true);
         }
     }
     {   // the head: every row's argmax (on the raw logits, as the token path's), and with cand its candidates
@@ -5608,7 +5685,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             if (tap >= 0)
                 CU(cudaMemcpyAsync(g_taps + (size_t) tap * g_taps_ld * C, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
         }
-        run_layer_attn(M, Ly, l, T, pos0, W.h, W.pos, nb, 0, W.r, W, msg);
+        run_layer_attn(M, Ly, l, vis, T, pos0, W.h, W.pos, nb, 0, W.r, W, msg);
         dump_f("blk." + std::to_string(vis) + ".attn_out", W.r, TC);
         if (l % c.block == 0) ++nb;
         // the MoE
@@ -5755,7 +5832,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             }
             t_exp += now() - te0;
             conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, W.r, W.h);
+            conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, W.r, W.h, vis, l, true);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
@@ -5845,7 +5922,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             }
             t_exp += now() - te0;
             conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, W.r, W.h);
+            conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, W.r, W.h, vis, l, true);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
@@ -5911,7 +5988,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             g_pf.lap(g_pf.experts);
             t_exp += now() - te0;
             conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, W.r, W.h);
+            conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, W.r, W.h, vis, l, true);
             g_pf.lap(g_pf.rest);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
@@ -6108,12 +6185,12 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             g_pf.lap(g_pf.experts);
             t_exp += now() - te0;
             conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, W.r, W.h);
+            conv_write(W.tmp, Ly.h_mlp, Ly.sc_mlp, T, C, W.r, W.h, vis, l, true);
             g_pf.lap(g_pf.rest);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-        run_prefill_moe(M, Ly, l, T, W.x16, top, w, W.r, W.h, W, EC, t_exp);
+        run_prefill_moe(M, Ly, l, vis, T, W.x16, top, w, W.r, W.h, W, EC, t_exp);
         g_pf.lap(g_pf.rest);
         dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
     }
@@ -6308,7 +6385,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         g_pf.start();
         for (int off = 0; off < T; off += sub_chunk) {
             const int ts = std::min(sub_chunk, T - off);
-            run_layer_attn(M, Ly, l, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
+            run_layer_attn(M, Ly, l, vis, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
                            W.r + (size_t) off * C, W);
         }
         if (l % c.block == 0) ++nb;
@@ -6338,7 +6415,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
             std::fwrite(hdr, 4, 3, g_trace);
             std::fwrite(top_h, 4, S, g_trace);
         }
-        run_prefill_moe(M, Ly, l, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp);
+        run_prefill_moe(M, Ly, l, vis, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp);
         if (pf) prefetch(l + depth, depth);
         g_pf.lap(g_pf.rest);
     }
@@ -7016,7 +7093,12 @@ int main(int argc, char** argv) {
     Shards S(model);
     Model M;
     Config& c = M.c;
-    const std::string a = "inkling2.";
+    // (unsloth's files since 2026-11-23 and ISTA-DASLab GSQ-RCO GGUFs are written as llama.cpp master writes them:
+    //  general.architecture inkling2_loop, a layer's arrays where PR #32187 writes a visit's, and the loop's own key
+    //  and tensor names - the same weights)
+    const auto* arch = S.get("general.architecture");
+    const bool ml = arch && arch->s == "inkling2_loop";
+    const std::string a = ml ? "inkling2_loop." : "inkling2.";
     // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal
     // values) read as one
     auto key = [&](const char* k1, const char* k2 = nullptr) -> double {
@@ -7049,9 +7131,15 @@ int main(int argc, char** argv) {
     c.up_cap = (float) key("mlp_up_softcap", "activation.situ_linear_beta");
     c.logit_cap = (float) key("final_logit_softcapping");
     // the loop (Inkling-2-Mini): block_count counts the layer visits, the core's layers once a pass
-    if (S.get(a + "num_loops")) c.n_pass = (int) key("num_loops");
+    if (S.get(a + "num_loops") || S.get(a + "loop.count")) c.n_pass = (int) key("num_loops", "loop.count");
     if (c.n_pass > 1) {
-        c.core0 = (int) key("loop.core_start"), c.core1 = (int) key("loop.core_end"), c.rank = (int) key("loop.gate_rank");
+        c.core0 = (int) key("loop.core_start", "loop.start"), c.core1 = (int) key("loop.core_end", "loop.end"),
+        c.rank = (int) key("loop.gate_rank");
+        if (ml) {   // (master's block_count counts the file's layers, not a token's visits; a loop that varies has other weights a pass)
+            if (S.get(a + "loop.varying") && S.get(a + "loop.varying")->num() != 0)
+                die("the looped core varies from pass to pass (loop.varying): not read");
+            c.n_visit += (c.n_pass - 1) * (c.core1 - c.core0);
+        }
         if (c.core0 <= 0 || c.core1 <= c.core0 || c.core0 % c.block || (c.core1 - c.core0) % c.block || c.rank <= 0)
             die("the looped core must start after the first block and span whole blocks");
     }
@@ -7059,9 +7147,10 @@ int main(int argc, char** argv) {
     c.n_layer = c.n_visit - (c.n_pass - 1) * n_core;
     {   // the pattern is a visit's; a layer's is its first visit's (the same in every pass)
         const auto* sp = S.get(a + "attention.sliding_window_pattern");
-        if (!sp || (int) sp->items.size() != c.n_visit) die("sliding_window_pattern");
+        const bool by_layer = ml && sp && (int) sp->items.size() == c.n_layer;   // (master's array is a layer's)
+        if (!sp || (!by_layer && (int) sp->items.size() != c.n_visit)) die("sliding_window_pattern");
         for (int l = 0; l < c.n_layer; ++l)
-            c.sliding.push_back(sp->items[l < c.core1 ? l : l + (c.n_pass - 1) * n_core].u != 0);
+            c.sliding.push_back(sp->items[by_layer ? l : (l < c.core1 ? l : l + (c.n_pass - 1) * n_core)].u != 0);
     }
     // (a row of an expert is whole blocks of its type: checked per tensor below; 64 covers NVFP4 and Q8_0)
     if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
@@ -7131,15 +7220,17 @@ int main(int argc, char** argv) {
         die(std::string(abl::layer != 0 ? "--ablate-layer" : "--ablate-scale") + " without --ablate FILE: nothing to project out");
     if (!abl::path.empty() && dual()) {   // (the expert-parallel / tensor-parallel modes sum the residual on the other GPU)
         std::fprintf(stderr, "NOTE: IK2_EP / IK2_TP: no --ablate (those modes do not project; the layer split does)\n");
-    } else if (!abl::path.empty()) {   // (the direction read once, a copy on every GPU)
-        abl::scale = abl::want_scale;
+    } else if (!abl::path.empty()) {   // (the direction bank read once, a copy on every GPU)
         std::string err;
-        if (!::mm3::ablate::load(abl::path, abl::layer, c.C, abl::scale, abl::dir, abl::what, err, "maya-ik2")) die(err);
+        if (!ik2::ablate::load(abl::path, abl::layer, c.C, c.n_layer, c.n_visit, abl::want_scale, abl::bank, err))
+            die(err);
+        abl::scale = abl::bank.scale;
+        abl::what = abl::bank.what;
         abl::dev.assign((size_t) n_gpu, nullptr);
         for (int d = 0; d < n_gpu; ++d) {
             CU(cudaSetDevice(d));
-            CU(cudaMalloc(&abl::dev[(size_t) d], abl::dir.size() * 4));
-            CU(cudaMemcpy(abl::dev[(size_t) d], abl::dir.data(), abl::dir.size() * 4, cudaMemcpyHostToDevice));
+            CU(cudaMalloc(&abl::dev[(size_t) d], abl::bank.dirs.size() * 4));
+            CU(cudaMemcpy(abl::dev[(size_t) d], abl::bank.dirs.data(), abl::bank.dirs.size() * 4, cudaMemcpyHostToDevice));
         }
         CU(cudaSetDevice(0));
         abl::loaded = true;
@@ -7603,7 +7694,7 @@ int main(int argc, char** argv) {
     M.embd_norm = load_f32(S, "token_embd_norm.weight", C);   // (on GPU 0, where the embedding rows go)
     std::vector<float> lp_q, lp_kv;   // a looped core's message queries, [2 n_core][C] each
     std::vector<float> lp_all;
-    if (c.n_pass > 1) {
+    if (c.n_pass > 1 && !ml) {   // (master: a core layer's four rows are its own loop_msg_query, read below)
         lp_q = host_f32(S, "loop_res_query.weight", (size_t) 2 * n_core * C);
         lp_kv = host_f32(S, "loop_kv_res_query.weight", (size_t) 2 * n_core * C);
     }
@@ -7732,8 +7823,9 @@ int main(int argc, char** argv) {
         }
         if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the core: its later passes' message gates and queries
             static const char* mod[4] = {"attn", "k", "v", "mlp"};
+            static const char* mod_ml[4] = {"q", "k", "v", "ffn"};   // (master's *_ctrl)
             for (int m = 0; m < 4; ++m) {
-                const std::string p = b + "loop_" + mod[m] + "_";
+                const std::string p = ml ? b + "loop_" + mod_ml[m] + "_ctrl_" : b + "loop_" + mod[m] + "_";
                 Ly.lp_down[m] = load_f32(S, p + "down.weight", (size_t) c.rank * 2 * C);
                 for (int fg = 0; fg < 2; ++fg) {   // (the file's [C][rank] by rank, [rank][C]: k::loop_gate's layout)
                     const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), C * c.rank);
@@ -7746,10 +7838,14 @@ int main(int argc, char** argv) {
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
             const size_t i = (size_t) (l - c.core0);
             std::vector<float> q(4 * C);
-            std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
-            std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
-            std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
-            std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            if (ml) {   // (master keeps a core layer's four rows together, in this order)
+                q = host_f32(S, b + "loop_msg_query.weight", (size_t) 4 * C);
+            } else {
+                std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
+                std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            }
             Ly.lp_query = dev_f32(q);
             lp_all.insert(lp_all.end(), q.begin(), q.end());
             if (l == c.core1 - 1) M.lp_query_all = dev_f32(lp_all);
@@ -8689,9 +8785,14 @@ int main(int argc, char** argv) {
             g_offs.host[l] = (const uint8_t*) dp;
         }
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };
+        auto dense_ok = [&](const Layer& Ly) {
+            const bool q_ok = Ly.sliding
+                                  ? (blocks(Ly.wqkvrg) || (blocks(Ly.wq) && blocks(Ly.wk) && blocks(Ly.wv) && blocks(Ly.wr) && blocks(Ly.wgate)))
+                                  : ((blocks(Ly.wqrg) || (blocks(Ly.wq) && blocks(Ly.wr) && blocks(Ly.wgate))) && blocks(Ly.wk) && blocks(Ly.wv));
+            return blocks(Ly.wo) && q_ok;
+        };
         bool raw = blocks(M.out_w);
-        for (const auto& Ly : M.L)
-            raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
+        for (const auto& Ly : M.L) raw = raw && dense_ok(Ly);
         if (!raw) die("the offload path: a dense matrix is not kept as blocks");
         for (int l = 0; l < c.n_layer; ++l) {
             Layer& Ly = M.L[l];
@@ -8782,10 +8883,15 @@ int main(int argc, char** argv) {
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
+        auto dense_ok = [&](const Layer& Ly) {
+            const bool q_ok = Ly.sliding
+                                  ? (blocks(Ly.wqkvrg) || (blocks(Ly.wq) && blocks(Ly.wk) && blocks(Ly.wv) && blocks(Ly.wr) && blocks(Ly.wgate)))
+                                  : ((blocks(Ly.wqrg) || (blocks(Ly.wq) && blocks(Ly.wr) && blocks(Ly.wgate))) && blocks(Ly.wk) && blocks(Ly.wv));
+            return blocks(Ly.wo) && q_ok;
+        };
         bool all = !EC.pools.empty(), raw = blocks(M.out_w);
         for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
-        for (const auto& Ly : M.L)
-            raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
+        for (const auto& Ly : M.L) raw = raw && dense_ok(Ly);
         if (all && raw) {
             const double tw = now();
             const uint64_t m0 = EC.misses, b0 = EC.bytes_up;

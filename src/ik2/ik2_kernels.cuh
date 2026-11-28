@@ -297,6 +297,7 @@ void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* 
 void mv_blocks_ref(int type, const uint8_t* W, int N, int K, const float* x, float* y, cudaStream_t s);
 /// ... for T tokens, x [T] rows x_ld apart, y [T] rows y_ld apart: each token's y is mv_blocks' to the bit, the matrix
 /// read from the memory once (a verify window's products over a matrix kept as blocks).
+void mv_blocks_rows_init();
 void mv_blocks_rows(int type, const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
                     cudaStream_t s);
 
@@ -582,7 +583,8 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 
 /// ggml type ids of the blocks these decode.
 constexpr int kQ4_K = 12, kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18,
-               kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kNVFP4 = 40;
+               kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kBF16 = 30,
+               kNVFP4 = 40, kQ2_0 = 42;
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);
@@ -697,5 +699,10 @@ bool experts_block_exact();
 /// loses its component along the unit direction r - y -= scale * r (r . y) - and then res [T][C] (null: none) is
 /// added.  A row's bits do not depend on T.  Zero scale: y + res as the fused conv adds it (the capture runs).
 void project_res(float* y, const float* r, float scale, const float* res, int T, int C, cudaStream_t s);
+/// Multi-direction refusal ablation: V [K][C] (orthonormal or zero rows).  post_add == false projects y before
+/// adding res (write mode); post_add == true adds res first, then projects the combined stream (stream mode).
+/// A row's bits do not depend on T.  Zero scale: y + res.
+void project_res_k(float* y, const float* V, int K, float scale, const float* res, bool post_add, int T, int C,
+                   cudaStream_t s);
 
 }  // namespace ik2::k
