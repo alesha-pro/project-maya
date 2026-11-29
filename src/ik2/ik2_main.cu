@@ -2858,7 +2858,7 @@ TwoGpu g_two;
 constexpr int kTwoWin = 8;   // a verify window's tokens at most (kBlockMax)
 
 // GPU 1's share of a token's MoE (after GPU 0's router GEMV on g_s): x and the logits over, routed and run there
-void two_send(const Model& M, int l, Work& W, bool exp_tc) {
+void two_send(const Model& M, int l, Work& W, bool exp_tc, bool exp_iq_gu = false, bool exp_iq_dn = false) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     TwoGpu& T = g_two;
@@ -2877,14 +2877,23 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc) {
     int* rtop = T.route_d;
     float* rw = (float*) (T.route_d + c.K);
     k::route_token(T.rlog, T.bias[l], c.E, c.K, c.route_scale, T.tab[l], T.sc[0][l], T.sc[1][l], T.sc[2][l], rtop, rw,
-                   T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s, T.xq, C, exp_tc ? (uint16_t*) T.gu32 : nullptr);
+                   T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s, T.xq, C,
+                   (exp_tc || exp_iq_gu) ? (uint16_t*) T.gu32 : nullptr);
     if (exp_tc) {
         k::experts_gate_up_swiglu_mma(T.blob, c.K, Ly.eb[0], (const uint16_t*) T.gu32, C, c.F, T.sg, T.su, c.gate_cap,
                                       c.up_cap, T.h16, T.s);
-        k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+    } else if (exp_iq_gu) {
+        k::experts_gate_up_swiglu_iq_mma(T.blob, c.K, Ly.ty[0], Ly.eb[0], (const uint16_t*) T.gu32, C, c.F, T.sg, T.su,
+                                         c.gate_cap, c.up_cap, T.h16, T.s);
     } else {
         k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su, c.gate_cap,
                                   c.up_cap, T.h16, T.s);
+    }
+    if (exp_tc) {
+        k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+    } else if (exp_iq_dn) {
+        k::experts_down_iq_mma(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+    } else {
         k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
     }
     CU(cudaEventRecord(T.ev_y, T.s));
@@ -2911,7 +2920,7 @@ void two_take(const Model& M, Work& W) {
 // woken by an event once they are, copies the bytes in, routes and runs its picks as above and writes their rows into
 // the slot; GPU 0 takes the rows only where it has a pick of GPU 1's - a visit without one (most: GPU 1 holds the
 // experts the profile picks rarely) waits for nothing at all.)
-void two_send_mail(const Model& M, int l, Work& W, bool exp_tc) {
+void two_send_mail(const Model& M, int l, Work& W, bool exp_tc, bool exp_iq_gu = false, bool exp_iq_dn = false) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     TwoGpu& T = g_two;
@@ -2935,14 +2944,23 @@ void two_send_mail(const Model& M, int l, Work& W, bool exp_tc) {
     float* const rlog = T.rcv + C;
     k::mail_recv((const float*) (d1 + T.ml.x), C, c.E, xq, rlog, (unsigned*) (d1 + T.ml.freed), n, T.s);
     k::route_token(rlog, T.bias[l], c.E, c.K, c.route_scale, T.tab[l], T.sc[0][l], T.sc[1][l], T.sc[2][l], rtop, rw, T.blob,
-                   T.tok, T.inv, T.sg, T.su, T.wt, T.s, xq, C, exp_tc ? (uint16_t*) T.gu32 : nullptr);
+                   T.tok, T.inv, T.sg, T.su, T.wt, T.s, xq, C,
+                   (exp_tc || exp_iq_gu) ? (uint16_t*) T.gu32 : nullptr);
     if (exp_tc) {
         k::experts_gate_up_swiglu_mma(T.blob, c.K, Ly.eb[0], (const uint16_t*) T.gu32, C, c.F, T.sg, T.su, c.gate_cap, c.up_cap,
                                       T.h16, T.s);
-        k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+    } else if (exp_iq_gu) {
+        k::experts_gate_up_swiglu_iq_mma(T.blob, c.K, Ly.ty[0], Ly.eb[0], (const uint16_t*) T.gu32, C, c.F, T.sg, T.su,
+                                         c.gate_cap, c.up_cap, T.h16, T.s);
     } else {
         k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xq, C, c.F, T.sg, T.su, c.gate_cap, c.up_cap,
                                   T.h16, T.s);
+    }
+    if (exp_tc) {
+        k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+    } else if (exp_iq_dn) {
+        k::experts_down_iq_mma(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+    } else {
         k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
     }
     k::mail_publish(T.blob, T.y32, c.K, C, (float*) (d1 + T.ml.rows), (unsigned*) (d1 + T.ml.rows_word), n, T.s);
@@ -3415,16 +3433,18 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
 #endif
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        const bool exp_iq_gu = exp_mma && !g_lane && !exp_tc && k::experts_iq_gu_fits(Ly.ty[0], Ly.ty[1], C, c.F);
+        const bool exp_iq_dn = exp_mma && !g_lane && !exp_tc && k::experts_iq_down_fits(Ly.ty[2], C, c.F);
         if (g_two.on) {   // (two GPUs: GPU 1's picks there, beside GPU 0's - through the ring when IK2_PEER_DIRECT_SIGNAL=1)
 #if !defined(MAYA_USE_HIP)   // (the ring is NVIDIA's: g_two.mail stays false in a HIP build)
-            if (g_two.mail) two_send_mail(M, l, W, exp_tc);
+            if (g_two.mail) two_send_mail(M, l, W, exp_tc, exp_iq_gu, exp_iq_dn);
             else
 #endif
-            two_send(M, l, W, exp_tc);
+            two_send(M, l, W, exp_tc, exp_iq_gu, exp_iq_dn);
         }
         k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1],
                        Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
-                       exp_tc ? (uint16_t*) W.gu32 : nullptr);
+                       (exp_tc || exp_iq_gu) ? (uint16_t*) W.gu32 : nullptr);
         if (g_off) {   // (the offload path: the picks the tier does not hold copied into staging, their slots filled)
             const auto& st = g_offs.stage[g_offs.pool[l]];
             if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
@@ -3446,10 +3466,18 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         if (exp_tc) {
             k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
-            k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+        } else if (exp_iq_gu) {
+            k::experts_gate_up_swiglu_iq_mma(W.blob, c.K, Ly.ty[0], Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg,
+                                             W.su, c.gate_cap, c.up_cap, W.h16, g_s);
         } else {
             k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
                                       c.gate_cap, c.up_cap, W.h16, g_s);
+        }
+        if (exp_tc) {
+            k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+        } else if (exp_iq_dn) {
+            k::experts_down_iq_mma(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+        } else {
             k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
         }
         if (g_two.on) {
@@ -5032,20 +5060,30 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         }
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        const bool exp_iq_gu = exp_mma && !g_lane && !exp_tc && k::experts_iq_gu_fits(Ly.ty[0], Ly.ty[1], C, c.F);
+        const bool exp_iq_dn = exp_mma && !g_lane && !exp_tc && k::experts_iq_down_fits(Ly.ty[2], C, c.F);
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
         for (int t = 0; t < T; ++t) {
             float* xt = W.xq + (size_t) t * C;
             k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
                            Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, xt, C,
-                           exp_tc ? (uint16_t*) W.gu32 : nullptr);
+                           (exp_tc || exp_iq_gu) ? (uint16_t*) W.gu32 : nullptr);
             if (exp_tc) {
                 k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                               c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+            } else if (exp_iq_gu) {
+                k::experts_gate_up_swiglu_iq_mma(W.blob, c.K, Ly.ty[0], Ly.eb[0], (const uint16_t*) W.gu32, C, c.F,
+                                                 W.sg, W.su, c.gate_cap, c.up_cap, W.h16, g_s);
             } else {
                 k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
+            }
+            if (exp_tc) {
+                k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+            } else if (exp_iq_dn) {
+                k::experts_down_iq_mma(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+            } else {
                 k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
             }
             const bool ab = abl::wants_slot(sl[t], vis, l, true);

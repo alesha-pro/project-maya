@@ -3924,6 +3924,135 @@ void test_repack_q8p() {
     }
 }
 
+void test_experts_iq_mma() {
+    if (k::arch_class() < 75) return;
+    const int gu_types[] = {k::kIQ1_S, k::kIQ1_M, k::kIQ2_XXS, k::kIQ2_XS, k::kIQ2_S, k::kIQ3_XXS, k::kIQ3_S};
+    const char* gu_names[] = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"};
+    const int dn_types[] = {k::kIQ4_NL, k::kQ2_0};
+    const char* dn_names[] = {"IQ4_NL", "Q2_0"};
+    expect_true("experts_iq_gu_fits",
+                k::experts_iq_gu_fits(k::kIQ3_S, k::kIQ3_S, 2304, 1152) &&
+                    k::experts_iq_gu_fits(k::kIQ1_S, k::kIQ1_S, 256, 128) &&
+                    !k::experts_iq_gu_fits(k::kIQ3_S, k::kIQ2_S, 2304, 1152) &&
+                    !k::experts_iq_gu_fits(k::kNVFP4, k::kNVFP4, 2304, 1152));
+    expect_true("experts_iq_down_fits",
+                k::experts_iq_down_fits(k::kIQ4_NL, 2304, 1152) &&
+                    k::experts_iq_down_fits(k::kQ2_0, 2304, 1152) &&
+                    !k::experts_iq_down_fits(k::kQ2_0, 2304, 96) &&
+                    !k::experts_iq_down_fits(k::kNVFP4, 2304, 1152));
+    constexpr int C = 256, F = 128, S = 5;
+    auto* input = dev(fvec(C, 2.0f));
+    auto* tokens = dev(std::vector<int>(S, 0));
+    auto sgv = fvec(S), suv = fvec(S);
+    auto *sg = dev(sgv), *su = dev(suv);
+    auto* limbs = dev_n<uint16_t>(2 * C);
+    k::to_f16_limbs(input, C, limbs, 0);
+    auto *ref_h = dev_n<uint16_t>(S * F), *got_h = dev_n<uint16_t>(S * F);
+    for (int ti = 0; ti < 7; ++ti) {
+        const int ty = gu_types[ti];
+        const size_t mb = (size_t) C * F / k::block_values(ty) * k::block_bytes(ty);
+        auto pool = rand_blocks(ty, (size_t) S * 2 * C * F);
+        auto* dpool = dev(pool);
+        std::vector<const uint8_t*> ptrs;
+        for (int j = 0; j < S; ++j) ptrs.push_back(dpool + 2 * j * mb);
+        auto** blobs = dev(ptrs);
+        k::experts_gate_up_swiglu(blobs, tokens, S, ty, ty, mb, input, C, F, sg, su, 20, 20, ref_h, 0);
+        k::experts_gate_up_swiglu_iq_mma(blobs, S, ty, mb, limbs, C, F, sg, su, 20, 20, got_h, 0);
+        const auto hr = host(ref_h, S * F), hg = host(got_h, S * F);
+        std::vector<double> expected(hr.size());
+        std::vector<float> actual(hr.size());
+        for (size_t i = 0; i < hr.size(); ++i) expected[i] = h2f_host(hr[i]), actual[i] = h2f_host(hg[i]);
+        char label[96];
+        std::snprintf(label, sizeof label, "experts_gate_up_swiglu_iq_mma %s", gu_names[ti]);
+        expect(label, actual, expected, 2e-3, 2e-3);
+        // kHeldElsewhere slot left untouched
+        ptrs[2] = (const uint8_t*) k::kHeldElsewhere;
+        auto** blobs2 = dev(ptrs);
+        CU(cudaMemset(got_h, 0x5A, (size_t) S * F * 2));
+        k::experts_gate_up_swiglu_iq_mma(blobs2, S, ty, mb, limbs, C, F, nullptr, nullptr, 20, 20, got_h, 0);
+        const auto hg2 = host(got_h, S * F);
+        bool kept = true;
+        for (int i = 0; i < F; ++i) kept &= (hg2[2 * F + i] == 0x5A5Au);
+        std::snprintf(label, sizeof label, "experts_gate_up_swiglu_iq_mma %s kHeldElsewhere", gu_names[ti]);
+        expect_true(label, kept);
+        cudaFree(blobs2), cudaFree(blobs), cudaFree(dpool);
+    }
+    auto *y_ref = dev_n<float>(S * C), *y_got = dev_n<float>(S * C);
+    for (int ti = 0; ti < 2; ++ti) {
+        const int ty = dn_types[ti];
+        const size_t mb = (size_t) C * F / k::block_values(ty) * k::block_bytes(ty);
+        auto pool = rand_blocks(ty, (size_t) S * C * F);
+        auto* dpool = dev(pool);
+        std::vector<const uint8_t*> ptrs;
+        for (int j = 0; j < S; ++j) ptrs.push_back(dpool + j * mb);
+        auto** blobs = dev(ptrs);
+        k::experts_down(blobs, S, ty, 0, ref_h, C, F, y_ref, 0);
+        k::experts_down_iq_mma(blobs, S, ty, 0, ref_h, C, F, y_got, 0);
+        const auto want = host(y_ref, S * C);
+        char label[96];
+        std::snprintf(label, sizeof label, "experts_down_iq_mma %s", dn_names[ti]);
+        expect(label, host(y_got, S * C), std::vector<double>(want.begin(), want.end()), 2e-4, 2e-3);
+        cudaFree(blobs), cudaFree(dpool);
+    }
+    cudaFree(y_ref), cudaFree(y_got), cudaFree(ref_h), cudaFree(got_h), cudaFree(limbs);
+    cudaFree(sg), cudaFree(su), cudaFree(tokens), cudaFree(input);
+    if (getenv("IK2_TEST_IQ_TIME")) {
+        constexpr int MC = 2304, MF = 1152, MS = 8;
+        auto* mx = dev(fvec(MC, 2.0f));
+        auto* ml = dev_n<uint16_t>(2 * MC);
+        k::to_f16_limbs(mx, MC, ml, 0);
+        auto* mtok = dev(std::vector<int>(MS, 0));
+        auto* mh = dev_n<uint16_t>(MS * MF);
+        auto* my = dev_n<float>(MS * MC);
+        cudaEvent_t e0, e1;
+        CU(cudaEventCreate(&e0));
+        CU(cudaEventCreate(&e1));
+        auto bench = [&](auto&& f) {
+            for (int i = 0; i < 10; ++i) f();
+            CU(cudaEventRecord(e0));
+            for (int i = 0; i < 100; ++i) f();
+            CU(cudaEventRecord(e1));
+            CU(cudaEventSynchronize(e1));
+            float ms = 0;
+            CU(cudaEventElapsedTime(&ms, e0, e1));
+            return ms * 10.0f;   // us per call
+        };
+        for (int ti = 0; ti < 7; ++ti) {
+            const int ty = gu_types[ti];
+            const size_t mb = (size_t) MC * MF / k::block_values(ty) * k::block_bytes(ty);
+            auto pool = rand_blocks(ty, (size_t) MS * 2 * MC * MF);
+            auto* dpool = dev(pool);
+            std::vector<const uint8_t*> ptrs;
+            for (int j = 0; j < MS; ++j) ptrs.push_back(dpool + 2 * j * mb);
+            auto** blobs = dev(ptrs);
+            const float us_old = bench([&] { k::experts_gate_up_swiglu(blobs, mtok, MS, ty, ty, mb, mx, MC, MF, nullptr, nullptr, 20, 20, mh, 0); });
+            const float us_new = bench([&] { k::experts_gate_up_swiglu_iq_mma(blobs, MS, ty, mb, ml, MC, MF, nullptr, nullptr, 20, 20, mh, 0); });
+            const double gb = (double) MS * 2.0 * (double) mb / 1e9;
+            std::printf("  IQ gate_up %-7s: old %6.1f us -> mma %5.1f us (%.2fx, %.0f GB/s)\n",
+                        gu_names[ti], us_old, us_new, us_old / us_new, gb / (us_new * 1e-6));
+            cudaFree(blobs), cudaFree(dpool);
+        }
+        for (int ti = 0; ti < 2; ++ti) {
+            const int ty = dn_types[ti];
+            const size_t mb = (size_t) MC * MF / k::block_values(ty) * k::block_bytes(ty);
+            auto pool = rand_blocks(ty, (size_t) MS * MC * MF);
+            auto* dpool = dev(pool);
+            std::vector<const uint8_t*> ptrs;
+            for (int j = 0; j < MS; ++j) ptrs.push_back(dpool + j * mb);
+            auto** blobs = dev(ptrs);
+            const float us_old = bench([&] { k::experts_down(blobs, MS, ty, 0, mh, MC, MF, my, 0); });
+            const float us_new = bench([&] { k::experts_down_iq_mma(blobs, MS, ty, 0, mh, MC, MF, my, 0); });
+            const double gb = (double) MS * (double) mb / 1e9;
+            std::printf("  IQ down    %-7s: old %6.1f us -> mma %5.1f us (%.2fx, %.0f GB/s)\n",
+                        dn_names[ti], us_old, us_new, us_old / us_new, gb / (us_new * 1e-6));
+            cudaFree(blobs), cudaFree(dpool);
+        }
+        CU(cudaEventDestroy(e0));
+        CU(cudaEventDestroy(e1));
+        cudaFree(my), cudaFree(mh), cudaFree(mtok), cudaFree(ml), cudaFree(mx);
+    }
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -3936,6 +4065,11 @@ int main() {
     }
     if (getenv("IK2_TEST_WINDOW_ONLY")) {   // (the exact window's checks alone: a GPU without the tensor-core kernels)
         test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (getenv("IK2_TEST_IQ_ONLY")) {
+        test_experts_iq_mma();
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }
@@ -3973,6 +4107,7 @@ int main() {
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
     test_repack_q8p();
+    test_experts_iq_mma();
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

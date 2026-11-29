@@ -286,6 +286,16 @@ void experts_gate_up_swiglu_mma(const uint8_t* const* blob, int S, size_t eb0, c
                                 const float* sg, const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s);
 void experts_down_mma(const uint8_t* const* blob, int S, size_t off_down, const uint16_t* h, int C, int F, float* y,
                       cudaStream_t s);
+/// One token's IQ / Q2_0 experts through the tensor cores (exact FP16 weight dequant, FP32 per-sub-block scale;
+/// Turing / Ampere sm_75+): gate_up handles IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S (C % 256,
+/// F % 8); down handles IQ4_NL (F % 32) and Q2_0 (F % 64) with C % 16.
+bool experts_iq_gu_fits(int ty_gate, int ty_up, int C, int F);
+bool experts_iq_down_fits(int ty_down, int C, int F);
+void experts_gate_up_swiglu_iq_mma(const uint8_t* const* blob, int S, int ty, size_t eb0, const uint16_t* x16, int C,
+                                   int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* h,
+                                   cudaStream_t s);
+void experts_down_iq_mma(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C,
+                         int F, float* y, cudaStream_t s);
 void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
                   float* y, cudaStream_t s);
 
