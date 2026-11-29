@@ -684,6 +684,13 @@ void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* to
                          float gcap, float ucap, uint16_t* h, cudaStream_t s);
 void experts_block_down_q8(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
                            int F, const uint16_t* h, float* y, cudaStream_t s);
+/// experts_block_gu / _down over IQ / Q2_0 experts (sm_75+): each member's h / y is experts_gate_up_swiglu_iq_mma /
+/// experts_down_iq_mma's to the bit (same warp split and super-block arithmetic), reading each expert once per group.
+void experts_block_gu_iq(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
+                         int ty, size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,
+                         float gcap, float ucap, uint16_t* h, cudaStream_t s);
+void experts_block_down_iq(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down,
+                           size_t off_down, int C, int F, const uint16_t* h, float* y, cudaStream_t s);
 /// attn_res_jobs for T tokens: job j's queries q + j nq C, its output out + j nq T C ([nq][T][C]).
 void attn_res_jobs_block(const ResStates& states, int n, const float* q, int nq, int jobs, int T, int C, float eps,
                          float* out, cudaStream_t s);

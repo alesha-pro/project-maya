@@ -7979,6 +7979,303 @@ experts_down_q2_mma_kernel(const uint8_t* const* __restrict__ blob, size_t off_d
     y[(size_t) slot * C + r + 8] = tot.y;
 }
 
+// Grouped verify-window IQ / Q2_0 expert kernels (T = 2..8): share iq_superblock_mma and the exact same SPLIT and
+// reduction order as the T = 1 kernels above, so every member's h and y match the one-token path bit-for-bit while
+// reading each expert's weights once for all members in its group.
+template <int TY, int SPLIT, int NT>
+__global__ void __launch_bounds__(SPLIT * 32)
+experts_block_gu_iq_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                           const int* __restrict__ tok_g, const int* __restrict__ row_g, size_t off_up, int C, int F,
+                           const uint16_t* __restrict__ limbs, const float* __restrict__ sg,
+                           const float* __restrict__ su, float gcap, float ucap, uint16_t* h) {
+    __shared__ float2 part[SPLIT][NT][32];
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, gr = lane >> 2, t = lane & 3;
+    const int r = blockIdx.x * 8 + gr;
+    const int nk = C >> 8;
+    constexpr size_t kBytes = iq_gu_block_bytes<TY>();
+    const size_t rb = (size_t) nk * kBytes;
+    const uint8_t* a = blob[grp] + (size_t) r * rb;
+    const uint8_t* b = a + off_up;
+    const uint4* xp[NT];
+    bool x_ok[NT];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        const int mem = (j * 8 + gr) >> 1, limb = gr & 1;
+        x_ok[j] = mem < n;
+        const int tk = x_ok[j] ? tok_g[grp * kGroupMax + mem] : 0;
+        xp[j] = (const uint4*) (limbs + ((size_t) tk * 2 + limb) * C) + t;
+    }
+    float v[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) v[j][0] = v[j][1] = v[j][2] = v[j][3] = 0.0f;
+    for (int blk = split; blk < nk; blk += SPLIT)
+        iq_superblock_mma<TY, NT, true>(a + (size_t) blk * kBytes, b + (size_t) blk * kBytes, xp, x_ok, blk, n, t, v);
+#pragma unroll
+    for (int j = 0; j < NT; ++j) part[split][j][lane] = make_float2(v[j][0] + v[j][1], v[j][2] + v[j][3]);
+    __syncthreads();
+    if (split) return;
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        float2 tot = part[0][j][lane];
+#pragma unroll
+        for (int s = 1; s < SPLIT; ++s) tot.x += part[s][j][lane].x, tot.y += part[s][j][lane].y;
+        const int mem = j * 4 + t;
+        if (mem < n) {
+            const int slot = row_g[grp * kGroupMax + mem];
+            const float gg = tot.x * (sg ? sg[slot] : 1.0f), u = tot.y * (su ? su[slot] : 1.0f);
+            h[(size_t) slot * F + r] =
+                f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
+        }
+    }
+}
+
+template <int SPLIT>
+__global__ void __launch_bounds__(SPLIT * 32)
+experts_block_down_iq4nl_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                                const int* __restrict__ row_g, size_t off_down, int C, int F,
+                                const uint16_t* __restrict__ h, float* y) {
+    __shared__ float4 part[SPLIT][32];
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, gr = lane >> 2, t = lane & 3;
+    const int r = blockIdx.x * 16 + gr;
+    const int nk = F >> 5;
+    const size_t rb = (size_t) nk * 18;
+    const uint8_t* a = blob[grp] + off_down + (size_t) r * rb;
+    const uint8_t* b = a + 8 * rb;
+    const bool x_ok = gr < n;
+    const uint2* xp = (const uint2*) (h + (size_t) (x_ok ? row_g[grp * kGroupMax + gr] : 0) * F) + t;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (split < nk) {
+        IqDownStep cur = iq_down_step_load(a, b, split, t);
+        for (int k = split; k < nk; k += SPLIT) {
+            IqDownStep nxt = cur;
+            if (k + SPLIT < nk) nxt = iq_down_step_load(a, b, k + SPLIT, t);
+            const uint32_t la = iq4nl_lut4(cur.qa, false), lb = iq4nl_lut4(cur.qb, false);
+            const uint32_t ha = iq4nl_lut4(cur.qa, true), hb = iq4nl_lut4(cur.qb, true);
+            const uint32_t af0[4] = {q8_pair(la), q8_pair(lb), q8_pair_hi(la), q8_pair_hi(lb)};
+            const uint32_t af1[4] = {q8_pair(ha), q8_pair(hb), q8_pair_hi(ha), q8_pair_hi(hb)};
+            uint2 xl = make_uint2(0, 0), xh = xl;
+            if (x_ok) xl = __ldg(xp + k * 8), xh = __ldg(xp + k * 8 + 4);
+            float bs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            mma16816(bs, af0, xl.x, xl.y);
+            mma16816(bs, af1, xh.x, xh.y);
+            const float da = h2f((uint16_t) cur.da), db = h2f((uint16_t) cur.db);
+            v[0] += da * bs[0], v[1] += da * bs[1], v[2] += db * bs[2], v[3] += db * bs[3];
+            cur = nxt;
+        }
+    }
+    part[split][lane] = make_float4(v[0], v[1], v[2], v[3]);
+    __syncthreads();
+    if (split) return;
+    float4 tot = part[0][lane];
+#pragma unroll
+    for (int s = 1; s < SPLIT; ++s) {
+        const float4 z = part[s][lane];
+        tot.x += z.x, tot.y += z.y, tot.z += z.z, tot.w += z.w;
+    }
+    if (2 * t < n) {
+        const int slot = row_g[grp * kGroupMax + 2 * t];
+        y[(size_t) slot * C + r] = tot.x, y[(size_t) slot * C + r + 8] = tot.z;
+    }
+    if (2 * t + 1 < n) {
+        const int slot = row_g[grp * kGroupMax + 2 * t + 1];
+        y[(size_t) slot * C + r] = tot.y, y[(size_t) slot * C + r + 8] = tot.w;
+    }
+}
+
+template <int SPLIT>
+__global__ void __launch_bounds__(SPLIT * 32)
+experts_block_down_q2_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                             const int* __restrict__ row_g, size_t off_down, int C, int F,
+                             const uint16_t* __restrict__ h, float* y) {
+    __shared__ float4 part[SPLIT][32];
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, gr = lane >> 2, t = lane & 3;
+    const int r = blockIdx.x * 16 + gr;
+    const int nk = F >> 6;
+    const size_t rb = (size_t) nk * 18;
+    const uint8_t* a = blob[grp] + off_down + (size_t) r * rb;
+    const uint8_t* b = a + 8 * rb;
+    const bool x_ok = gr < n;
+    const uint4* xp = (const uint4*) (h + (size_t) (x_ok ? row_g[grp * kGroupMax + gr] : 0) * F) + 2 * t;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (split < nk) {
+        IqDownStep cur = iq_down_step_load(a, b, split, t);
+        for (int k = split; k < nk; k += SPLIT) {
+            IqDownStep nxt = cur;
+            if (k + SPLIT < nk) nxt = iq_down_step_load(a, b, k + SPLIT, t);
+            uint4 x0 = make_uint4(0, 0, 0, 0), x1 = x0;
+            if (x_ok) x0 = __ldg(xp + k * 8), x1 = __ldg(xp + k * 8 + 1);
+            const uint32_t xb[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            float bs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const uint32_t qa = cur.qa >> (8 * m), qb = cur.qb >> (8 * m);
+                const uint32_t af[4] = {q2_pair_h2(qa), q2_pair_h2(qb), q2_pair_h2(qa >> 4), q2_pair_h2(qb >> 4)};
+                mma16816(bs, af, xb[2 * m], xb[2 * m + 1]);
+            }
+            const float da = h2f((uint16_t) cur.da), db = h2f((uint16_t) cur.db);
+            v[0] += da * bs[0], v[1] += da * bs[1], v[2] += db * bs[2], v[3] += db * bs[3];
+            cur = nxt;
+        }
+    }
+    part[split][lane] = make_float4(v[0], v[1], v[2], v[3]);
+    __syncthreads();
+    if (split) return;
+    float4 tot = part[0][lane];
+#pragma unroll
+    for (int s = 1; s < SPLIT; ++s) {
+        const float4 z = part[s][lane];
+        tot.x += z.x, tot.y += z.y, tot.z += z.z, tot.w += z.w;
+    }
+    if (2 * t < n) {
+        const int slot = row_g[grp * kGroupMax + 2 * t];
+        y[(size_t) slot * C + r] = tot.x, y[(size_t) slot * C + r + 8] = tot.z;
+    }
+    if (2 * t + 1 < n) {
+        const int slot = row_g[grp * kGroupMax + 2 * t + 1];
+        y[(size_t) slot * C + r] = tot.y, y[(size_t) slot * C + r + 8] = tot.w;
+    }
+}
+
+// ---- Fast coalesced FP16 decodes for IQ / Q2_0 / IQ4_NL / IQ4_XS (prefill): 1 thread = 8 contiguous FP16 (uint4 store),
+// zero stack array, 1 warp per 256-value super-block (4 threads per IQ4_NL block, 8 threads per Q2_0 block).
+__device__ __forceinline__ uint4 u8x8_sg_f16(uint32_t g0, uint32_t g1, uint32_t sg, float db) {
+    auto f = [&](uint32_t v, uint32_t b) { return __int_as_float(__float_as_int(db * (float) v) ^ (b << 31)); };
+    return make_uint4(
+        f2_to_u32(f(g0 & 0xFFu, sg & 1u), f((g0 >> 8) & 0xFFu, (sg >> 1) & 1u)),
+        f2_to_u32(f((g0 >> 16) & 0xFFu, (sg >> 2) & 1u), f(g0 >> 24, (sg >> 3) & 1u)),
+        f2_to_u32(f(g1 & 0xFFu, (sg >> 4) & 1u), f((g1 >> 8) & 0xFFu, (sg >> 5) & 1u)),
+        f2_to_u32(f((g1 >> 16) & 0xFFu, (sg >> 6) & 1u), f(g1 >> 24, (sg >> 7) & 1u)));
+}
+__device__ __forceinline__ uint4 iq1_n8_f16(uint32_t n, float delta, float dl) {
+    auto v = [&](int sh) { return dl * ((float) ((int) ((n >> sh) & 15u) - 1) + delta); };
+    return make_uint4(f2_to_u32(v(0), v(8)), f2_to_u32(v(16), v(24)), f2_to_u32(v(4), v(12)), f2_to_u32(v(20), v(28)));
+}
+__device__ __forceinline__ uint4 i8x8_f16(uint32_t w0, uint32_t w1, float d) {
+    auto f = [&](uint32_t w, int sh) { return d * (float) (int8_t) ((w >> sh) & 0xFFu); };
+    return make_uint4(f2_to_u32(f(w0, 0), f(w0, 8)), f2_to_u32(f(w0, 16), f(w0, 24)),
+                      f2_to_u32(f(w1, 0), f(w1, 8)), f2_to_u32(f(w1, 16), f(w1, 24)));
+}
+
+template <int TY>
+__global__ void __launch_bounds__(256)
+decode_f16_iq256_kernel(const uint8_t* __restrict__ blocks, size_t nblk, uint16_t* __restrict__ out) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t blk = idx >> 5;
+    if (blk >= nblk) return;
+    const int lane = (int) (idx & 31), ib = lane >> 2, l = lane & 3;
+    uint4 res;
+    if constexpr (TY == kIQ1_S) {
+        const uint8_t* b = blocks + blk * 50;
+        const float d = h2f((uint16_t) ld2_a2(b));
+        const uint32_t h = ld2_a2(b + 34 + 2 * ib);
+        const float dl = d * (float) (2 * (int) ((h >> 12) & 7u) + 1);
+        const float delta = (h & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+        const uint32_t q = __ldg(b + 2 + 4 * ib + l);
+        const uint32_t n = __ldg(ik2_iq::dev::iq1s_grid_gpu + (q | (((h >> (3 * l)) & 7u) << 8)));
+        res = iq1_n8_f16(n, delta, dl);
+    } else if constexpr (TY == kIQ1_M) {
+        const uint8_t* b = blocks + blk * 56;
+        const uint32_t sc01 = ld4_a2(b + 48), sc23 = ld4_a2(b + 52);
+        const float d = iq1m_d_u2(make_uint2(sc01, sc23));
+        const int sh = 16 * ((ib >> 1) & 1) + 6 * (ib & 1) + (l < 2 ? 0 : 3);
+        const float dl = d * (float) (2 * (int) ((((ib & 4) ? sc23 : sc01) >> sh) & 7u) + 1);
+        const uint32_t hn = (ld2_a2(b + 32 + 2 * ib) >> (4 * l)) & 0xFu;
+        const float delta = (hn & 8u) ? -IQ1S_DELTA : IQ1S_DELTA;
+        const uint32_t q = __ldg(b + 4 * ib + l);
+        const uint32_t n = __ldg(ik2_iq::dev::iq1s_grid_gpu + (q | ((hn & 7u) << 8)));
+        res = iq1_n8_f16(n, delta, dl);
+    } else if constexpr (TY == kIQ2_XXS) {
+        const uint8_t* b = blocks + blk * 66;
+        const float d = h2f((uint16_t) ld2_a2(b));
+        const uint32_t aux = ld4_a2(b + 6 + 8 * ib);
+        const float db = d * (0.5f + (float) (aux >> 28)) * 0.25f;
+        const uint2 g = __ldg((const uint2*) (ik2_iq::dev::iq2xxs_grid + __ldg(b + 2 + 8 * ib + l)));
+        const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+        res = u8x8_sg_f16(g.x, g.y, sg, db);
+    } else if constexpr (TY == kIQ2_XS) {
+        const uint8_t* b = blocks + blk * 74;
+        const float d = h2f((uint16_t) ld2_a2(b));
+        const uint32_t sc = __ldg(b + 66 + ib);
+        const float db = d * (0.5f + (float) ((sc >> (l < 2 ? 0 : 4)) & 0xFu)) * 0.25f;
+        const uint32_t q16 = ld2_a2(b + 2 + 8 * ib + 2 * l);
+        const uint2 g = __ldg((const uint2*) (ik2_iq::dev::iq2xs_grid + (q16 & 511u)));
+        const uint32_t sg = iq_signs8(q16 >> 9);
+        res = u8x8_sg_f16(g.x, g.y, sg, db);
+    } else if constexpr (TY == kIQ2_S) {
+        const uint8_t* b = blocks + blk * 82;
+        const float d = h2f((uint16_t) ld2_a2(b));
+        const uint32_t sc = __ldg(b + 74 + ib);
+        const float db = d * (0.5f + (float) ((sc >> (l < 2 ? 0 : 4)) & 0xFu)) * 0.25f;
+        const uint32_t qh = __ldg(b + 66 + ib), q = __ldg(b + 2 + 4 * ib + l), sg = __ldg(b + 34 + 4 * ib + l);
+        const uint2 g = __ldg((const uint2*) (ik2_iq::dev::iq2s_grid + (q | ((qh << (8 - 2 * l)) & 0x300u))));
+        res = u8x8_sg_f16(g.x, g.y, sg, db);
+    } else if constexpr (TY == kIQ3_XXS) {
+        const uint8_t* b = blocks + blk * 98;
+        const float d = h2f((uint16_t) ld2_a2(b));
+        const uint32_t aux = ld4_a2(b + 66 + 4 * ib);
+        const float db = d * (0.5f + (float) (aux >> 28)) * 0.5f;
+        const uint32_t q16 = ld2_a2(b + 2 + 8 * ib + 2 * l);
+        const uint32_t g0 = __ldg(ik2_iq::dev::iq3xxs_grid + (q16 & 0xFFu));
+        const uint32_t g1 = __ldg(ik2_iq::dev::iq3xxs_grid + (q16 >> 8));
+        const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+        res = u8x8_sg_f16(g0, g1, sg, db);
+    } else if constexpr (TY == kIQ3_S) {
+        const uint8_t* b = blocks + blk * 110;
+        const float d = h2f((uint16_t) ld2_a2(b));
+        const uint32_t sc = (__ldg(b + 106 + (ib >> 1)) >> (4 * (ib & 1))) & 0xFu;
+        const float dl = d * (float) (1 + 2 * (int) sc);
+        const uint32_t qh = __ldg(b + 66 + ib), q16 = ld2_a2(b + 2 + 8 * ib + 2 * l), sg = __ldg(b + 74 + 4 * ib + l);
+        const uint32_t g0 = __ldg(ik2_iq::dev::iq3s_grid + ((q16 & 0xFFu) | ((qh << (8 - 2 * l)) & 256u)));
+        const uint32_t g1 = __ldg(ik2_iq::dev::iq3s_grid + ((q16 >> 8) | ((qh << (7 - 2 * l)) & 256u)));
+        res = u8x8_sg_f16(g0, g1, sg, dl);
+    } else {   // kIQ4_XS
+        const uint8_t* b = blocks + blk * 136;
+        const uint32_t h = ld4_a2(b), sl = ld4_a2(b + 4);
+        const float d = h2f((uint16_t) (h & 0xFFFFu));
+        const int ls = (int) ((sl >> (4 * ib)) & 0xFu) | (int) (((h >> (16 + 2 * ib)) & 3u) << 4);
+        const float dl = d * (float) (ls - 32);
+        const bool hi = l >= 2;
+        const int qoff = 8 + 16 * ib + 8 * (l & 1);
+        const uint32_t v0 = iq4nl_lut4(ld4_a2(b + qoff), hi), v1 = iq4nl_lut4(ld4_a2(b + qoff + 4), hi);
+        res = i8x8_f16(v0, v1, dl);
+    }
+    *(uint4*) (out + blk * 256 + (size_t) lane * 8) = res;
+}
+
+__global__ void __launch_bounds__(256)
+decode_f16_iq4nl_kernel(const uint8_t* __restrict__ blocks, size_t nblk, uint16_t* __restrict__ out) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t blk = idx >> 2;
+    if (blk >= nblk) return;
+    const int l = (int) (idx & 3);
+    const uint8_t* b = blocks + blk * 18;
+    const float d = h2f((uint16_t) ld2_a2(b));
+    const bool hi = l >= 2;
+    const int qoff = 2 + 8 * (l & 1);
+    const uint32_t v0 = iq4nl_lut4(ld4_a2(b + qoff), hi), v1 = iq4nl_lut4(ld4_a2(b + qoff + 4), hi);
+    *(uint4*) (out + blk * 32 + (size_t) l * 8) = i8x8_f16(v0, v1, d);
+}
+
+__global__ void __launch_bounds__(256)
+decode_f16_q2_0_kernel(const uint8_t* __restrict__ blocks, size_t nblk, uint16_t* __restrict__ out) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t blk = idx >> 3;
+    if (blk >= nblk) return;
+    const int l = (int) (idx & 7);
+    const uint8_t* b = blocks + blk * 18;
+    const uint32_t du = ld2_a2(b), dh2 = du | (du << 16);
+    const uint32_t q16 = ld2_a2(b + 2 + 2 * l);
+    *(uint4*) (out + blk * 64 + (size_t) l * 8) = make_uint4(
+        h2_mul(q2_pair_h2(q16), dh2), h2_mul(q2_pair_h2(q16 >> 4), dh2),
+        h2_mul(q2_pair_h2(q16 >> 8), dh2), h2_mul(q2_pair_h2(q16 >> 12), dh2));
+}
+
 }  // namespace
 
 int arch_class() {
@@ -9040,6 +9337,67 @@ void experts_down_iq_mma(const uint8_t* const* blob, int S, int ty_down, size_t 
     }
     check("experts_down_iq_mma");
 }
+template <int TY>
+static void launch_experts_block_gu_iq(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G,
+                                       int T, size_t off_up, int C, int F, const uint16_t* limbs, const float* sg,
+                                       const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
+    const int w = experts_iq_gu_split();
+    const dim3 g((unsigned) (F / 8), (unsigned) G);
+#define IK2_BLK_IQ_GU(W) \
+    do { \
+        if (T <= 4) experts_block_gu_iq_kernel<TY, W, 1><<<g, W * 32, 0, s>>>(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h); \
+        else experts_block_gu_iq_kernel<TY, W, 2><<<g, W * 32, 0, s>>>(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h); \
+    } while (0)
+    if (w == 3) IK2_BLK_IQ_GU(3);
+    else if (w == 6) IK2_BLK_IQ_GU(6);
+    else IK2_BLK_IQ_GU(9);
+#undef IK2_BLK_IQ_GU
+}
+void experts_block_gu_iq(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
+                         int ty, size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,
+                         float gcap, float ucap, uint16_t* h, cudaStream_t s) {
+    if (G <= 0) return;
+    need_class(75, "experts_block_gu_iq");
+    switch (ty) {
+        case kIQ1_S:   launch_experts_block_gu_iq<kIQ1_S>  (blob, n, tok, row, G, T, off_up, C, F, limbs, sg, su, gcap, ucap, h, s); break;
+        case kIQ1_M:   launch_experts_block_gu_iq<kIQ1_M>  (blob, n, tok, row, G, T, off_up, C, F, limbs, sg, su, gcap, ucap, h, s); break;
+        case kIQ2_XXS: launch_experts_block_gu_iq<kIQ2_XXS>(blob, n, tok, row, G, T, off_up, C, F, limbs, sg, su, gcap, ucap, h, s); break;
+        case kIQ2_XS:  launch_experts_block_gu_iq<kIQ2_XS> (blob, n, tok, row, G, T, off_up, C, F, limbs, sg, su, gcap, ucap, h, s); break;
+        case kIQ2_S:   launch_experts_block_gu_iq<kIQ2_S>  (blob, n, tok, row, G, T, off_up, C, F, limbs, sg, su, gcap, ucap, h, s); break;
+        case kIQ3_XXS: launch_experts_block_gu_iq<kIQ3_XXS>(blob, n, tok, row, G, T, off_up, C, F, limbs, sg, su, gcap, ucap, h, s); break;
+        case kIQ3_S:   launch_experts_block_gu_iq<kIQ3_S>  (blob, n, tok, row, G, T, off_up, C, F, limbs, sg, su, gcap, ucap, h, s); break;
+        default:
+            std::fprintf(stderr, "ik2::k::experts_block_gu_iq: unsupported type %d\n", ty);
+            std::abort();
+    }
+    check("experts_block_gu_iq");
+}
+void experts_block_down_iq(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down,
+                           size_t off_down, int C, int F, const uint16_t* h, float* y, cudaStream_t s) {
+    if (G <= 0) return;
+    need_class(75, "experts_block_down_iq");
+    const int w = experts_iq_down_split(ty_down);
+    const dim3 g((unsigned) (C / 16), (unsigned) G);
+    if (ty_down == kIQ4_NL) {
+#define IK2_BLK_IQ4NL(W) experts_block_down_iq4nl_kernel<W><<<g, W * 32, 0, s>>>(blob, n, row, off_down, C, F, h, y)
+        if (w == 2) IK2_BLK_IQ4NL(2);
+        else if (w == 4) IK2_BLK_IQ4NL(4);
+        else if (w == 6) IK2_BLK_IQ4NL(6);
+        else IK2_BLK_IQ4NL(8);
+#undef IK2_BLK_IQ4NL
+    } else if (ty_down == kQ2_0) {
+#define IK2_BLK_Q2(W) experts_block_down_q2_kernel<W><<<g, W * 32, 0, s>>>(blob, n, row, off_down, C, F, h, y)
+        if (w == 2) IK2_BLK_Q2(2);
+        else if (w == 6) IK2_BLK_Q2(6);
+        else if (w == 8) IK2_BLK_Q2(8);
+        else IK2_BLK_Q2(4);
+#undef IK2_BLK_Q2
+    } else {
+        std::fprintf(stderr, "ik2::k::experts_block_down_iq: unsupported type %d\n", ty_down);
+        std::abort();
+    }
+    check("experts_block_down_iq");
+}
 void experts_gate_up(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
                      const float* x, int C, int F, float* gu, cudaStream_t s) {
     if (S <= 0) return;
@@ -9707,6 +10065,38 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
         decode_f16_q8_kernel<<<grid(n / 32, kBlk / 8), kBlk, 0, s>>>(blocks, n / 32, out);
         check("decode_f16_q8");
         return;
+    }
+    if ((((uintptr_t) blocks & 1) == 0) && (((uintptr_t) out & 15) == 0)) {
+        if (type == kIQ4_NL && n % 32 == 0) {
+            decode_f16_iq4nl_kernel<<<grid(n / 8), kBlk, 0, s>>>(blocks, n / 32, out);
+            check("decode_f16_iq4nl");
+            return;
+        }
+        if (type == kQ2_0 && n % 64 == 0) {
+            decode_f16_q2_0_kernel<<<grid(n / 8), kBlk, 0, s>>>(blocks, n / 64, out);
+            check("decode_f16_q2_0");
+            return;
+        }
+        if (n % 256 == 0) {
+            const size_t nblk = n / 256;
+            const unsigned gr = grid(n / 8);
+            bool hit = true;
+            switch (type) {
+                case kIQ1_S:   decode_f16_iq256_kernel<kIQ1_S>  <<<gr, kBlk, 0, s>>>(blocks, nblk, out); break;
+                case kIQ1_M:   decode_f16_iq256_kernel<kIQ1_M>  <<<gr, kBlk, 0, s>>>(blocks, nblk, out); break;
+                case kIQ2_XXS: decode_f16_iq256_kernel<kIQ2_XXS><<<gr, kBlk, 0, s>>>(blocks, nblk, out); break;
+                case kIQ2_XS:  decode_f16_iq256_kernel<kIQ2_XS> <<<gr, kBlk, 0, s>>>(blocks, nblk, out); break;
+                case kIQ2_S:   decode_f16_iq256_kernel<kIQ2_S>  <<<gr, kBlk, 0, s>>>(blocks, nblk, out); break;
+                case kIQ3_XXS: decode_f16_iq256_kernel<kIQ3_XXS><<<gr, kBlk, 0, s>>>(blocks, nblk, out); break;
+                case kIQ3_S:   decode_f16_iq256_kernel<kIQ3_S>  <<<gr, kBlk, 0, s>>>(blocks, nblk, out); break;
+                case kIQ4_XS:  decode_f16_iq256_kernel<kIQ4_XS> <<<gr, kBlk, 0, s>>>(blocks, nblk, out); break;
+                default: hit = false; break;
+            }
+            if (hit) {
+                check("decode_f16_iq256");
+                return;
+            }
+        }
     }
     if ((type == kIQ3_XXS || type == kIQ4_XS) && n % 256 == 0 && (((uintptr_t) out & 3) == 0) &&
         (((uintptr_t) blocks & (type == kIQ4_XS ? 3 : 1)) == 0)) {

@@ -4246,19 +4246,28 @@ void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, fl
 // k::kHeldElsewhere.  Every member's row is the window kernels' - the token path's to the bit - wherever its expert
 // sits: drafting on two GPUs gives plain decoding's answers there.
 static_assert(kTwoWin == kBlockMax, "the two-GPU window's buffers");
-static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int T, int S, bool tc) {
+static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int T, int S, bool tc,
+                                bool iq_gu = false, bool iq_dn = false) {
+    if (tc || iq_gu) k::f16_limbs_rows(G.wx, T, c.C, G.wlimbs, G.s);
     if (tc) {
-        k::f16_limbs_rows(G.wx, T, c.C, G.wlimbs, G.s);
         k::experts_block_gu(G.wblob, G.wn, G.wtok, G.wrow, S, T, Ly.eb[0], c.C, c.F, G.wlimbs, G.sg, G.su, c.gate_cap,
                             c.up_cap, G.h16, G.s);
-        k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, G.y32, G.s);
+    } else if (iq_gu) {
+        k::experts_block_gu_iq(G.wblob, G.wn, G.wtok, G.wrow, S, T, Ly.ty[0], Ly.eb[0], c.C, c.F, G.wlimbs, G.sg, G.su,
+                               c.gate_cap, c.up_cap, G.h16, G.s);
     } else {
         k::experts_gate_up_swiglu_mem(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, c.C, c.F,
                                       G.sg, G.su, c.gate_cap, c.up_cap, G.h16, G.s);
+    }
+    if (tc) {
+        k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, G.y32, G.s);
+    } else if (iq_dn) {
+        k::experts_block_down_iq(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, G.y32, G.s);
+    } else {
         k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, G.y32, G.s);
     }
 }
-void two_send_win(const Model& M, int l, Work& W, int T, bool tc) {
+void two_send_win(const Model& M, int l, Work& W, int T, bool tc, bool iq_gu = false, bool iq_dn = false) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     TwoGpu& G = g_two;
@@ -4276,7 +4285,7 @@ void two_send_win(const Model& M, int l, Work& W, int T, bool tc) {
     }
     k::group_route(G.wroute, (const float*) (G.wroute + S), S, c.K, G.tab[l], G.sc[0][l], G.sc[1][l], G.sc[2][l], G.wblob,
                    G.wn, G.wtok, G.wrow, G.sg, G.su, G.wt, G.inv, G.s);
-    two_run_win_experts(Ly, c, G, T, S, tc);
+    two_run_win_experts(Ly, c, G, T, S, tc, iq_gu, iq_dn);
     CU(cudaEventRecord(G.ev_y, G.s));
 #if defined(_WIN32)
     if (!g_graph) (void) cudaStreamQuery(G.s);   // (Windows + AMD start queued work only at a host wait)
@@ -4295,7 +4304,7 @@ void two_take_win(const Model& M, Work& W, int T) {
     k::two_take_rows_g(g_blk.blob, g_blk.n, g_blk.row, G.y_in, S, c.C, W.y32, g_s);
 }
 #if !defined(MAYA_USE_HIP)
-void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc) {
+void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc, bool iq_gu = false, bool iq_dn = false) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     TwoGpu& G = g_two;
@@ -4316,7 +4325,7 @@ void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc) {
                  (unsigned*) (d1 + G.ml.freed), n, G.s);
     k::group_route(G.wroute, (const float*) (G.wroute + S), S, c.K, G.tab[l], G.sc[0][l], G.sc[1][l], G.sc[2][l], G.wblob,
                    G.wn, G.wtok, G.wrow, G.sg, G.su, G.wt, G.inv, G.s);
-    two_run_win_experts(Ly, c, G, T, S, tc);
+    two_run_win_experts(Ly, c, G, T, S, tc, iq_gu, iq_dn);
     k::mail_publish_g(G.wblob, G.wn, G.wrow, G.y32, S, C, (float*) (d1 + G.ml.rows),
                       (unsigned*) (d1 + G.ml.rows_word), n, G.s);
 #if defined(_WIN32)
@@ -4614,16 +4623,47 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
 #else
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
 #endif
+        const bool use_tc = exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        const bool use_iq_gu = exp_mma && !use_tc && k::experts_iq_gu_fits(Ly.ty[0], Ly.ty[1], C, c.F);
+        const bool use_iq_dn = exp_mma && !use_tc && k::experts_iq_down_fits(Ly.ty[2], C, c.F);
         // (two GPUs: GPU 1's groups there with the same kernels, beside GPU 0's - the exact window only: spec_path)
         if (g_two.on) {
-            const bool use_tc = exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
 #if !defined(MAYA_USE_HIP)
-            if (g_two.mail) two_send_win_mail(M, l, W, T, use_tc);
+            if (g_two.mail) two_send_win_mail(M, l, W, T, use_tc, use_iq_gu, use_iq_dn);
             else
 #endif
-            two_send_win(M, l, W, T, use_tc);
+            two_send_win(M, l, W, T, use_tc, use_iq_gu, use_iq_dn);
         }
-        if (ex && !(exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F))) {
+        if (use_tc) {
+            uint16_t* limbs = (uint16_t*) W.gu32;
+            k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
+            k::experts_block_gu(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs, g_blk.sg,
+                                g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            k::experts_block_down(g_blk.blob, g_blk.n, g_blk.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32, g_s);
+        } else if (use_iq_gu || use_iq_dn) {
+            if (use_iq_gu) {
+                uint16_t* limbs = (uint16_t*) W.gu32;
+                k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
+                k::experts_block_gu_iq(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.ty[0], Ly.eb[0], C, c.F,
+                                       limbs, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            } else if (ex) {
+                k::experts_gate_up_swiglu_mem(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
+                                              W.xq, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            } else {
+                k::experts_gate_up_swiglu_g(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
+                                            W.xq, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            }
+            if (use_iq_dn) {
+                k::experts_block_down_iq(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], C, c.F,
+                                         W.h16, W.y32, g_s);
+            } else if (ex) {
+                k::experts_down_mem(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
+                                    W.y32, g_s);
+            } else {
+                k::experts_down_g(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
+                                  W.y32, g_s);
+            }
+        } else if (ex) {
             k::experts_gate_up_swiglu_mem(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
                                           W.xq, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down_mem(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,

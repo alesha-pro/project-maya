@@ -3996,6 +3996,84 @@ void test_experts_iq_mma() {
     }
     cudaFree(y_ref), cudaFree(y_got), cudaFree(ref_h), cudaFree(got_h), cudaFree(limbs);
     cudaFree(sg), cudaFree(su), cudaFree(tokens), cudaFree(input);
+    // Bit-for-bit parity of grouped verify-window IQ/Q2_0 kernels (T=2, 5, 8) against T=1 IQ MMA kernels
+    {
+        constexpr int BC = 256, BF = 128, BK = 4, BE = 10;
+        for (int ti = 0; ti < 7; ++ti) {
+            const int ty_gu = gu_types[ti], ty_dn = dn_types[ti & 1];
+            const size_t mb_gu = (size_t) BC * BF / k::block_values(ty_gu) * k::block_bytes(ty_gu);
+            const size_t mb_dn = (size_t) BC * BF / k::block_values(ty_dn) * k::block_bytes(ty_dn);
+            const size_t slot_b = 2 * mb_gu + mb_dn;
+            std::vector<uint8_t> pool((size_t) BE * slot_b);
+            auto gpool = rand_blocks(ty_gu, (size_t) BE * 2 * BC * BF);
+            auto dpool = rand_blocks(ty_dn, (size_t) BE * BC * BF);
+            for (int e = 0; e < BE; ++e) {
+                std::memcpy(pool.data() + e * slot_b, gpool.data() + e * 2 * mb_gu, 2 * mb_gu);
+                std::memcpy(pool.data() + e * slot_b + 2 * mb_gu, dpool.data() + e * mb_dn, mb_dn);
+            }
+            auto* dev_pool = dev(pool);
+            std::vector<const uint8_t*> tab(BE);
+            for (int e = 0; e < BE; ++e) tab[e] = dev_pool + e * slot_b;
+            auto** dtab = dev(tab);
+            auto sgt = fvec(BE), sut = fvec(BE);
+            for (auto& v : sgt) v = 0.5f + std::fabs(v);
+            for (auto& v : sut) v = 0.5f + std::fabs(v);
+            auto *dsg_t = dev(sgt), *dsu_t = dev(sut);
+            bool all_ok = true;
+            for (int T : {2, 5, 8}) {
+                const int BS = T * BK;
+                std::vector<int> top(BS);
+                std::vector<float> w(BS, 0.25f);
+                for (int t = 0; t < T; ++t) {
+                    std::vector<int> e(BE);
+                    for (int i = 0; i < BE; ++i) e[i] = i;
+                    std::shuffle(e.begin(), e.end(), rng);
+                    std::sort(e.begin(), e.begin() + BK);
+                    for (int j = 0; j < BK; ++j) top[t * BK + j] = e[j];
+                }
+                const auto xv = fvec((size_t) T * BC, 2.0f);
+                int* dtop = dev(top);
+                float *dx = dev(xv), *dw = dev(w);
+                const uint8_t** gblob = dev_n<const uint8_t*>(BS);
+                int *gn = dev_n<int>(BS), *gtok = dev_n<int>((size_t) BS * k::kGroupMax), *grow = dev_n<int>((size_t) BS * k::kGroupMax);
+                int* ginv = dev_n<int>(BS);
+                float *gsg = dev_n<float>(BS), *gsu = dev_n<float>(BS), *gwt = dev_n<float>(BS);
+                k::group_route(dtop, dw, BS, BK, dtab, dsg_t, dsu_t, nullptr, gblob, gn, gtok, grow, gsg, gsu, gwt, ginv, 0);
+                auto *h_win = dev_n<uint16_t>((size_t) BS * BF), *blimbs = dev_n<uint16_t>((size_t) T * 2 * BC);
+                auto* y_win = dev_n<float>((size_t) BS * BC);
+                k::f16_limbs_rows(dx, T, BC, blimbs, 0);
+                k::experts_block_gu_iq(gblob, gn, gtok, grow, BS, T, ty_gu, mb_gu, BC, BF, blimbs, gsg, gsu, 20, 20, h_win, 0);
+                k::experts_block_down_iq(gblob, gn, grow, BS, ty_dn, 2 * mb_gu, BC, BF, h_win, y_win, 0);
+                const auto hw = host(h_win, (size_t) BS * BF);
+                const auto yw = host(y_win, (size_t) BS * BC);
+                auto *h1 = dev_n<uint16_t>((size_t) BK * BF), *l1 = dev_n<uint16_t>(2 * BC);
+                auto* y1 = dev_n<float>((size_t) BK * BC);
+                for (int t = 0; t < T; ++t) {
+                    std::vector<const uint8_t*> bl(BK);
+                    std::vector<float> sg1(BK), su1(BK);
+                    for (int j = 0; j < BK; ++j)
+                        bl[j] = tab[top[t * BK + j]], sg1[j] = sgt[top[t * BK + j]], su1[j] = sut[top[t * BK + j]];
+                    auto** dbl = dev(bl);
+                    auto *dsg1 = dev(sg1), *dsu1 = dev(su1);
+                    k::to_f16_limbs(dx + (size_t) t * BC, BC, l1, 0);
+                    k::experts_gate_up_swiglu_iq_mma(dbl, BK, ty_gu, mb_gu, l1, BC, BF, dsg1, dsu1, 20, 20, h1, 0);
+                    k::experts_down_iq_mma(dbl, BK, ty_dn, 2 * mb_gu, h1, BC, BF, y1, 0);
+                    all_ok &= !std::memcmp(host(h1, (size_t) BK * BF).data(), hw.data() + (size_t) t * BK * BF, (size_t) BK * BF * 2);
+                    all_ok &= !std::memcmp(host(y1, (size_t) BK * BC).data(), yw.data() + (size_t) t * BK * BC, (size_t) BK * BC * 4);
+                    cudaFree(dbl), cudaFree(dsg1), cudaFree(dsu1);
+                }
+                for (void* p : {(void*) dtop, (void*) dx, (void*) dw, (void*) gblob, (void*) gn, (void*) gtok,
+                                (void*) grow, (void*) ginv, (void*) gsg, (void*) gsu, (void*) gwt, (void*) h_win,
+                                (void*) blimbs, (void*) y_win, (void*) h1, (void*) l1, (void*) y1})
+                    cudaFree(p);
+            }
+            char label[112];
+            std::snprintf(label, sizeof label, "experts_block_iq %s + %s = T=1 iq_mma bit for bit (T=2,5,8)",
+                          gu_names[ti], dn_names[ti & 1]);
+            expect_true(label, all_ok);
+            cudaFree(dsg_t), cudaFree(dsu_t), cudaFree(dtab), cudaFree(dev_pool);
+        }
+    }
     if (getenv("IK2_TEST_IQ_TIME")) {
         constexpr int MC = 2304, MF = 1152, MS = 8;
         auto* mx = dev(fvec(MC, 2.0f));
