@@ -403,6 +403,8 @@ void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s);
+/// Quantize n values (a multiple of 32) from F32 to planar Q8_0: int8 values q [n] and FP16 block scales d [n / 32].
+void quantize_f32_to_q8p(const float* x, size_t n, int8_t* q, uint16_t* d, cudaStream_t s);
 /// y [N] = W [N][K] . x [K] for a small dense matrix kept in FP16 (the sinks, a full layer's dynamic taps, the
 /// router): F32 sums, a warp a row.
 void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStream_t s);

@@ -3853,6 +3853,77 @@ void time_rows() {
     }
 }
 
+void test_repack_q8p() {
+    std::mt19937_64 r(0x51a9e1ull);
+    auto rf = [&](size_t n, float s = 1.0f) {
+        std::vector<float> v(n);
+        std::uniform_real_distribution<float> d(-s, s);
+        for (auto& x : v) x = d(r);
+        return v;
+    };
+    // 1. quantize_f32_to_q8p + decode_q8p_f16 (vectorized vs exact scalar formula)
+    {
+        const size_t n = 4096 * 32;
+        const auto x = rf(n, 3.0f);
+        float* dx = dev(x);
+        int8_t* dq = dev_n<int8_t>(n);
+        uint16_t *dd = dev_n<uint16_t>(n / 32), *df16 = dev_n<uint16_t>(n);
+        k::quantize_f32_to_q8p(dx, n, dq, dd, 0);
+        k::decode_q8p_f16(dq, dd, n, df16, 0);
+        const auto hq = host(dq, n);
+        const auto hd = host(dd, n / 32);
+        const auto hf16 = host(df16, n);
+        double max_rel = 0.0;
+        bool f16_exact = true;
+        for (size_t b = 0; b < n / 32; ++b) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32 + j]));
+            const float dv = h2f_host(hd[b]);
+            for (int j = 0; j < 32; ++j) {
+                const float recon = dv * (float) hq[b * 32 + j];
+                const uint16_t want_h = f2h_host(recon);
+                if (hf16[b * 32 + j] != want_h) f16_exact = false;
+                if (amax > 0.0f) max_rel = std::max(max_rel, (double) std::fabs(recon - x[b * 32 + j]) / (double) amax);
+            }
+        }
+        expect_true("quantize_f32_to_q8p max error <= 0.6/127 of block amax", max_rel <= 0.6 / 127.0);
+        expect_true("decode_q8p_f16 vec4 = exact scalar f2h(h2f(d) * q)", f16_exact);
+        cudaFree(dx), cudaFree(dq), cudaFree(dd), cudaFree(df16);
+    }
+    // 2. End-to-end repack (decode_f32 -> quantize_f32_to_q8p -> mv_q8p) vs mv_blocks for GSQ dense types
+    {
+        const int N = 128, K = 2304;
+        const auto x = rf((size_t) K, 1.5f);
+        float *dx = dev(x), *y_ref = dev_n<float>(N), *y_q8 = dev_n<float>(N);
+        float* f32 = dev_n<float>((size_t) N * K);
+        int8_t* dq = dev_n<int8_t>((size_t) N * K);
+        uint16_t* dd = dev_n<uint16_t>((size_t) N * (K / 32));
+        const int types[] = {k::kQ4_K, k::kQ5_K, k::kQ6_K, k::kIQ4_XS, k::kBF16};
+        const char* names[] = {"Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "BF16"};
+        for (int ti = 0; ti < 5; ++ti) {
+            const auto raw = rand_blocks(types[ti], (size_t) N * K);
+            uint8_t* dw = dev(raw);
+            k::mv_blocks(types[ti], dw, N, K, dx, y_ref, 0);
+            k::decode_f32(types[ti], dw, (size_t) N * K, f32, 0);
+            k::quantize_f32_to_q8p(f32, (size_t) N * K, dq, dd, 0);
+            k::mv_q8p(dq, dd, N, K, dx, y_q8, 0);
+            const auto hr = host(y_ref, N), hq = host(y_q8, N);
+            double sum_sq = 0.0, err_sq = 0.0;
+            for (int i = 0; i < N; ++i) {
+                const double e = (double) hq[i] - (double) hr[i];
+                err_sq += e * e;
+                sum_sq += (double) hr[i] * (double) hr[i];
+            }
+            const double rel_rmse = std::sqrt(err_sq / std::max(1e-12, sum_sq));
+            char label[96];
+            std::snprintf(label, sizeof label, "repack_q8p %s mv_q8p vs mv_blocks (rel_rmse %.5f < 0.005)", names[ti], rel_rmse);
+            expect_true(label, rel_rmse < 0.005);
+            cudaFree(dw);
+        }
+        cudaFree(dx), cudaFree(y_ref), cudaFree(y_q8), cudaFree(f32), cudaFree(dq), cudaFree(dd);
+    }
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -3901,6 +3972,7 @@ int main() {
     test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
+    test_repack_q8p();
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

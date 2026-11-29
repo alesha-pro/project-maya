@@ -5051,6 +5051,35 @@ __global__ void decode_q8p_f16_kernel(const int8_t* __restrict__ q, const uint16
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = f2h(h2f(d[i >> 5]) * (float) q[i]);
 }
+__global__ void decode_q8p_f16_vec4_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, size_t n4,
+                                           uint16_t* __restrict__ out) {
+    const size_t i4 = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n4) return;
+    const uint32_t w = __ldg((const uint32_t*) q + i4);
+    const float dv = h2f(__ldg(d + (i4 >> 3)));
+    const float v0 = dv * (float) (int8_t) (w & 0xFFu);
+    const float v1 = dv * (float) (int8_t) ((w >> 8) & 0xFFu);
+    const float v2 = dv * (float) (int8_t) ((w >> 16) & 0xFFu);
+    const float v3 = dv * (float) (int8_t) (w >> 24);
+    ((uint2*) out)[i4] = make_uint2(f2_to_u32(v0, v1), f2_to_u32(v2, v3));
+}
+__global__ void quantize_f32_to_q8p_kernel(const float* __restrict__ x, size_t nblk, int8_t* __restrict__ q,
+                                           uint16_t* __restrict__ d) {
+    const size_t bi = (size_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (bi >= nblk) return;
+    const int lane = threadIdx.x & 31;
+    const float v = x[bi * 32 + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const uint16_t dh = f2h(amax * (1.0f / 127.0f));
+    const float dq = h2f(dh);
+    const float id = dq > 0.0f ? (1.0f / dq) : 0.0f;
+    int qi = (int) rintf(v * id);
+    qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+    q[bi * 32 + lane] = (int8_t) qi;
+    if (lane == 0) d[bi] = dh;
+}
 
 // the routed slots' tables from the picks, on the device: slot i's expert e = top[i] - its blocks, its token, its
 // scales; wt = the route weight times down's scale
@@ -8822,8 +8851,22 @@ void mv_q8p(const int8_t* q, const uint16_t* d, int N, int K, const float* x, fl
 }
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s) {
     if (!n) return;
+    if ((n & 3) == 0 && (((uintptr_t) q & 3) == 0) && (((uintptr_t) out & 7) == 0)) {
+        decode_q8p_f16_vec4_kernel<<<grid(n >> 2), kBlk, 0, s>>>(q, d, n >> 2, out);
+        check("decode_q8p_f16_vec4");
+        return;
+    }
     decode_q8p_f16_kernel<<<grid(n), kBlk, 0, s>>>(q, d, n, out);
     check("decode_q8p_f16");
+}
+void quantize_f32_to_q8p(const float* x, size_t n, int8_t* q, uint16_t* d, cudaStream_t s) {
+    if (!n) return;
+    if (n & 31) {
+        std::fprintf(stderr, "ik2::k::quantize_f32_to_q8p: n %zu not a multiple of 32\n", n);
+        std::abort();
+    }
+    quantize_f32_to_q8p_kernel<<<grid(n >> 5, kBlk >> 5), kBlk, 0, s>>>(x, n >> 5, q, d);
+    check("quantize_f32_to_q8p");
 }
 
 void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStream_t s) {
